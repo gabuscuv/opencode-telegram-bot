@@ -111,6 +111,89 @@ async def get_server_info(request: Request) -> JSONResponse:
     return JSONResponse(content=model_json(info))
 
 
+@router.get("/api/session")
+async def list_sessions(request: Request) -> JSONResponse:
+    state = _state(request)
+    query = request.query_params
+
+    if query.get("cursor") is not None:
+        raise ApiError(
+            400,
+            invalid_cursor_error("Pagination cursors are not issued by this mock"),
+        )
+
+    order = query.get("order", "desc")
+    if order not in ("asc", "desc"):
+        raise ApiError(
+            400,
+            invalid_request_error("order must be asc or desc", field="order"),
+        )
+
+    limit: int | None = None
+    raw_limit = query.get("limit")
+    if raw_limit is not None:
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            raise ApiError(
+                400,
+                invalid_request_error("limit must be an integer", field="limit"),
+            ) from None
+        if limit < 0:
+            raise ApiError(
+                400,
+                invalid_request_error("limit must be non-negative", field="limit"),
+            )
+
+    parent_id: str | None = None
+    root_only = False
+    raw_parent = query.get("parentID")
+    if raw_parent is not None:
+        if raw_parent == "null":
+            root_only = True
+        else:
+            if _SESSION_ID_PATTERN.match(raw_parent) is None:
+                raise ApiError(
+                    400,
+                    invalid_request_error(
+                        "parentID must be a session ID or 'null'",
+                        field="parentID",
+                    ),
+                )
+            parent_id = raw_parent
+
+    archived: bool | None = None
+    raw_archived = query.get("archived")
+    if raw_archived is not None:
+        if raw_archived not in ("true", "false"):
+            raise ApiError(
+                400,
+                invalid_request_error(
+                    "archived must be true or false",
+                    field="archived",
+                ),
+            )
+        archived = raw_archived == "true"
+
+    sessions = state.list_sessions(
+        limit=limit,
+        order=order,
+        search=query.get("search"),
+        parent_id=parent_id,
+        root_only=root_only,
+        archived=archived,
+        directory=query.get("directory"),
+        project=query.get("project"),
+        subpath=query.get("subpath"),
+    )
+    return JSONResponse(
+        content={
+            "data": [model_json(state.session_info(session)) for session in sessions],
+            "cursor": {"previous": None, "next": None},
+        }
+    )
+
+
 @router.post("/api/session")
 async def create_session(request: Request) -> JSONResponse:
     body = await _parse_json_body(request, SessionCreateRequest)

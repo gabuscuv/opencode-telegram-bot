@@ -7,13 +7,20 @@ import inspect
 import logging
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from typing import Any, Self
+from dataclasses import dataclass
+from typing import Any, Literal, Self
 
 from telegram_supervisor.config import ProjectConfig, Settings
 from telegram_supervisor.models import Task, TaskStatus
 from telegram_supervisor.opencode_client import HttpOpenCodeClient, OpenCodeClient
-from telegram_supervisor.opencode_models import OpenCodeEvent
+from telegram_supervisor.opencode_models import (
+    OpenCodeEvent,
+    SessionInfo,
+    SessionList,
+    SessionMessages,
+)
 from telegram_supervisor.persistence import TaskStore, TaskStoreError
+from telegram_supervisor.session_history import analyze_messages, format_completion_details
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +69,19 @@ class InterruptRequestError(SupervisorError):
         self.task_id = task_id
         self.reason = reason
         super().__init__(f"Could not interrupt task {task_id}: {reason}")
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectStatus:
+    """Point-in-time view of a configured project's availability and queue."""
+
+    project_id: str
+    reachable: bool
+    version: str | None
+    error: str | None
+    active_task_id: str | None
+    active_status: TaskStatus | None
+    queued_tasks: int
 
 
 class Supervisor:
@@ -128,6 +148,114 @@ class Supervisor:
     def get_task(self, task_id: str) -> Task | None:
         task = self._tasks.get(task_id)
         return task.model_copy(deep=True) if task is not None else None
+
+    def get_task_by_session(self, session_id: str) -> Task | None:
+        """Return the supervisor task associated with a session, if any."""
+
+        matches = [task for task in self._tasks.values() if task.session_id == session_id]
+        if not matches:
+            return None
+        matches.sort(key=lambda task: (task.created_at, task.id))
+        return matches[-1].model_copy(deep=True)
+
+    async def project_statuses(self) -> list[ProjectStatus]:
+        """Probe configured OpenCode instances and report queue state per project."""
+
+        self._ensure_started()
+
+        async def probe(project_id: str) -> ProjectStatus:
+            client = self._clients[project_id]
+            reachable = False
+            version: str | None = None
+            error: str | None = None
+            try:
+                info = await client.get_server_info()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                error = self._safe_error_text(exc)
+            else:
+                reachable = True
+                version = info.version
+
+            project_tasks = [task for task in self._tasks.values() if task.project_id == project_id]
+            active = next(
+                (
+                    task
+                    for task in sorted(project_tasks, key=lambda item: item.created_at)
+                    if task.status
+                    in (
+                        TaskStatus.DISPATCHING,
+                        TaskStatus.RUNNING,
+                        TaskStatus.INTERRUPTING,
+                    )
+                ),
+                None,
+            )
+            queued = sum(1 for task in project_tasks if task.status is TaskStatus.QUEUED)
+            return ProjectStatus(
+                project_id=project_id,
+                reachable=reachable,
+                version=version,
+                error=error,
+                active_task_id=active.id if active is not None else None,
+                active_status=active.status if active is not None else None,
+                queued_tasks=queued,
+            )
+
+        return list(
+            await asyncio.gather(*(probe(project_id) for project_id in self._project_order))
+        )
+
+    def _ensure_known_project(self, project_id: str) -> ProjectConfig:
+        project = self._projects.get(project_id)
+        if project is None:
+            raise UnknownProjectError(project_id, self._project_order)
+        return project
+
+    async def list_sessions(
+        self,
+        project_id: str,
+        *,
+        limit: int | None = None,
+        order: Literal["asc", "desc"] | None = "desc",
+        search: str | None = None,
+    ) -> SessionList:
+        """List sessions from the OpenCode instance configured for a project."""
+
+        self._ensure_started()
+        self._ensure_known_project(project_id)
+        client = self._clients[project_id]
+        return await client.list_sessions(limit=limit, order=order, search=search)
+
+    async def get_session(self, project_id: str, session_id: str) -> SessionInfo:
+        """Retrieve session metadata from the configured project's instance."""
+
+        self._ensure_started()
+        self._ensure_known_project(project_id)
+        return await self._clients[project_id].get_session(session_id)
+
+    async def get_messages(
+        self,
+        project_id: str,
+        session_id: str,
+        *,
+        limit: int | None = None,
+        order: Literal["asc", "desc"] | None = None,
+        message_type: str | None = None,
+        cursor: str | None = None,
+    ) -> SessionMessages:
+        """Retrieve messages for a session from the configured project's instance."""
+
+        self._ensure_started()
+        self._ensure_known_project(project_id)
+        return await self._clients[project_id].get_messages(
+            session_id,
+            limit=limit,
+            order=order,
+            message_type=message_type,
+            cursor=cursor,
+        )
 
     def list_tasks(
         self,
@@ -881,13 +1009,15 @@ class Supervisor:
             return error_type
         return None
 
-    async def _fetch_assistant_result(
+    async def _fetch_success_details(
         self,
         client: OpenCodeClient,
         task: Task,
-    ) -> str | None:
+    ) -> tuple[str | None, str | None]:
+        """Return ``(final_assistant_text, completion_details)`` for a succeeded task."""
+
         if task.session_id is None:
-            return None
+            return None, "Summary incomplete: no OpenCode session was recorded."
         try:
             messages = await client.get_messages(task.session_id)
         except asyncio.CancelledError:
@@ -898,10 +1028,18 @@ class Supervisor:
                 task.id,
                 self._safe_error_text(exc),
             )
-            return None
-        if not messages.assistant_texts:
-            return None
-        return messages.assistant_texts[-1]
+            return None, "Summary incomplete: session messages could not be retrieved."
+        summary = analyze_messages(messages)
+        report = format_completion_details(summary, include_fallback=True)
+        return summary.final_response, report
+
+    async def _fetch_assistant_result(
+        self,
+        client: OpenCodeClient,
+        task: Task,
+    ) -> str | None:
+        result, _report = await self._fetch_success_details(client, task)
+        return result
 
     async def _finalize_outcome(
         self,
@@ -915,12 +1053,13 @@ class Supervisor:
         if task.is_terminal:
             return
         if outcome == "succeeded":
-            result = await self._fetch_assistant_result(client, task)
+            result, completion_report = await self._fetch_success_details(client, task)
             await self._finalize_task(
                 task,
                 TaskStatus.SUCCEEDED,
                 outcome="succeeded",
                 result=result,
+                completion_report=completion_report,
             )
             return
         if outcome == "failed":
@@ -989,10 +1128,13 @@ class Supervisor:
         outcome: str | None = None,
         result: str | None = None,
         error: str | None = None,
+        completion_report: str | None = None,
     ) -> None:
         if task.is_terminal:
             return
         safe_error = self._redact(error) if error is not None else None
+        safe_result = self._redact(result) if result is not None else None
+        safe_report = self._redact(completion_report) if completion_report is not None else None
         try:
             if target_status is TaskStatus.SUCCEEDED:
                 if task.status in (TaskStatus.DISPATCHING, TaskStatus.INTERRUPTING):
@@ -1001,7 +1143,8 @@ class Supervisor:
                     task.transition_to(
                         TaskStatus.SUCCEEDED,
                         outcome=outcome,
-                        result=result,
+                        result=safe_result,
+                        completion_report=safe_report,
                     )
             elif target_status is TaskStatus.FAILED:
                 if task.status is TaskStatus.INTERRUPTING:

@@ -94,6 +94,7 @@ class Task(BaseModel):
     outcome: str | None = None
     error: str | None = None
     result: str | None = None
+    completion_report: str | None = None
 
     @field_validator("id", "project_id", "session_id", "prompt")
     @classmethod
@@ -165,6 +166,7 @@ class Task(BaseModel):
         outcome: str | None = None,
         error: str | None = None,
         result: str | None = None,
+        completion_report: str | None = None,
     ) -> Task:
         """Apply a validated lifecycle transition and return the task."""
 
@@ -187,6 +189,8 @@ class Task(BaseModel):
             updates["error"] = error
         if result is not None:
             updates["result"] = result
+        if completion_report is not None:
+            updates["completion_report"] = completion_report
 
         for field_name, field_value in updates.items():
             setattr(self, field_name, field_value)

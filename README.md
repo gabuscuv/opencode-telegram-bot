@@ -145,13 +145,13 @@ contracts/opencode/2.6.7/openapi.json
 The integration is expected to use the documented HTTP API for:
 
 - Server information and availability.
-- Session creation and retrieval.
+- Session listing and retrieval, including sessions started outside Telegram.
 - Prompt submission.
 - Execution event monitoring.
-- Session message retrieval.
+- Session message retrieval (including pagination limits and mixed text/reasoning/tool content).
 - Execution interruption.
 
-Prompt acceptance must not be interpreted as task completion. The supervisor must monitor the actual execution lifecycle.
+Prompt acceptance must not be interpreted as task completion. The supervisor must monitor the actual execution lifecycle. Session metadata and message history are read from OpenCode on demand; the supervisor does not keep a separate session database.
 
 ## Development
 
@@ -198,11 +198,12 @@ The mock will provide deterministic execution scenarios, allowing the supervisor
 
 The OpenCode 2.6.7 API mock and the Telegram supervisor foundation/runtime are implemented and covered by automated tests:
 
-1. OpenCode API mock implemented and validated against the 2.6.7 contract (30 tests passing).
-2. OpenCode HTTP/SSE client implemented and tested against the running mock.
-3. Per-project FIFO queues, task dispatching, execution monitoring, interruption, SQLite persistence, and recovery handling implemented; supervisor tests pass (169 passed, 11 live-mock integration tests gated and passing when the mock is running).
-4. Telegram command handling (`/help`, `/projects`, `/task`, `/status`, `/cancel`), authorization, notifications, and entry point implemented.
-5. Remaining validation: real Telegram bot operation and existing OpenCode instances (`opencode-blender`, `opencode-dotnet`).
+1. OpenCode API mock implemented and validated against the 2.6.7 contract (33 tests passing; includes session listing).
+2. OpenCode HTTP/SSE client implemented and tested against the running mock, including mixed-content message parsing and session discovery.
+3. Per-project FIFO queues, task dispatching, execution monitoring, interruption, SQLite persistence, and recovery handling implemented; supervisor tests pass (191 passed, 11 live-mock integration tests gated and passing when the mock is running).
+4. Telegram command handling (`/start`, `/help`, `/projects`, `/task`, `/status`, `/cancel`, `/sessions`, `/session`, `/history`), authorization, completion summaries/notifications, and entry point implemented.
+5. OpenCode 2.6.7 assistant content parsing, session discovery/history inspection, project availability, and HTTP/SSE client are unit- and mock-tested.
+6. Remaining validation: real Telegram bot operation and existing OpenCode instances (`opencode-blender`, `opencode-dotnet`).
 
 See `docs/development.md`, `docs/opencode-api.md`, and `coordination/STATUS.md` for current details and known limitations.
 

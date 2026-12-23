@@ -56,7 +56,7 @@ uv run python -m telegram_supervisor.main
 
 Configuration is supplied through environment variables; `.env.example` is a template and is not loaded automatically. Required variables are `TELEGRAM_BOT_TOKEN`, `TELEGRAM_AUTHORIZED_USER_IDS`, and `OPENCODE_PROJECTS`. `SUPERVISOR_DATABASE_PATH` optionally sets the SQLite file path (default `supervisor.db`). Never commit credentials.
 
-Telegram commands: `/help`, `/projects`, `/task <project> <prompt>`, `/status <task_id>`, `/cancel <task_id>`. Every command enforces the authorized-user allowlist before taking action.
+Telegram commands: `/start`, `/help`, `/projects`, `/task <project> <prompt>`, `/status [task_id]`, `/cancel <task_id>`, `/sessions <project> [limit]`, `/session <project> <session_id|number>`, `/history <project> <session_id|number> [limit]`. Every command enforces the authorized-user allowlist before taking action. Responses use Telegram HTML formatting, escape dynamic content, and split long messages; `/sessions` numbers are scoped to the authorized user and project for the current process.
 
 ## Live Mock Integration Tests
 
@@ -74,7 +74,7 @@ OPENCODE_MOCK_BASE_URL=http://127.0.0.1:4096 \
   uv run pytest tests/test_mock_integration.py -q
 ```
 
-The integration tests cover the HTTP/SSE client contract and supervisor end-to-end flows: success, failure, slow, non-completing/interrupted execution, per-project serialization, cross-project concurrency, messages/result retrieval, and recovery reconciliation. Stop the mock after the run.
+The integration tests cover the HTTP/SSE client contract and supervisor end-to-end flows: server info, session list/filtering, sessions/messages, success, failure, slow, non-completing/interrupted execution, per-project serialization, cross-project concurrency, messages/result retrieval, and recovery reconciliation. Stop the mock after the run.
 
 ## Current Validation Scope
 

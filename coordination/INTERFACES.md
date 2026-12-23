@@ -13,9 +13,10 @@ Base URL is configurable per project (for the local mock: `http://127.0.0.1:4096
 | Operation | Method and path | Success response |
 |---|---|---|
 | Server info | `GET /api/info` | `ServerInfo` directly (no wrapper): required `version`, `pid`, `urls`, `paths: {tmp}`; optional `hostname`, `capabilities` |
+| List sessions | `GET /api/session` | `200 {"data": [Session.Info...], "cursor": {"previous": null, "next": null}}`; query `limit`, `order`, `search`, `parentID`, `archived`, `directory`, `project`, `subpath`, `cursor` |
 | Create session | `POST /api/session` | `200 {"data": Session.Info}` |
 | Get session | `GET /api/session/{sessionID}` | `200 {"data": Session.Info}` |
-| List messages | `GET /api/session/{sessionID}/message` | `200 {"data": [Session.Message.Info...], "cursor": {"previous": null, "next": null}}` |
+| List messages | `GET /api/session/{sessionID}/message` | `200 {"data": [Session.Message.Info...], "cursor": {"previous": null, "next": null}}`; query `limit`, `order`, `type`, `cursor` |
 | Submit prompt | `POST /api/session/{sessionID}/prompt` | `200 {"data": Session.Inbox.User}` |
 | Interrupt session | `POST /api/session/{sessionID}/interrupt` (optional `resume=true\|false`) | `200 {"interrupted": bool}` directly (no wrapper) |
 | Subscribe events | `GET /api/event` (optional `types`) | `text/event-stream` |
@@ -106,8 +107,14 @@ Reusing the same prompt `id` in the same session returns the original `Session.I
 `Session.Message.Info` variants returned by message listing:
 
 - `user`: `{"id", "time": {"created"}, "text", "type": "user"}` plus optional `metadata`, `files`, `agents`, `skills`
-- `assistant`: `{"id", "time": {"created"}, "type": "assistant", "agent", "model", "content": [{"type": "text", "text"}]}` plus optional `finish`
+- `assistant`: `{"id", "time": {"created", ...}, "type": "assistant", "agent", "model", "content": [Assistant.ContentPart...]}` plus optional `finish`, `metadata`, `error`, etc. `Assistant.ContentPart` in 2.6.7 is a union of:
+  - text: `{"type": "text", "text": "..."}`
+  - reasoning: `{"type": "reasoning", "text": "..."}` plus optional timing/native
+  - tool: `{"type": "tool", "id", "name", "state": {...}}` where `state.status` is `streaming|running|completed|error`, with `input`, optional `metadata`, `content: [{"type": "text", "text"} | {"type": "file", "uri", "mime", "name"?}]`, and optional structured `error`
 - `idle`: `{"id", "time": {"created"}, "type": "idle", "outcome": "succeeded|failed|interrupted"}` plus optional `error` (`Session.StructuredError`: `{"type", "message"}`)
+- Additional contract message variants modeled by the supervisor client: `system`, `synthetic`, `skill`, `shell`, `compaction`, `agent-switched`, `model-switched`, `location-switched`; unknown variants/content blocks are preserved as unsupported markers with warnings rather than failing the whole session response.
+
+Session list ordering is by session update time (`order=desc` newest first by default in the mock; supervisor requests `order=desc`). Message list `order=desc` returns newest first; the supervisor reverses results for chronological display. Pagination cursors remain `null` in the mock and incoming cursor values return `InvalidCursorError`.
 
 ### Error responses
 
@@ -165,7 +172,7 @@ Delivery semantics:
 
 ## Internal Supervisor Client Boundary
 
-The supervisor's OpenCode client should remain independent of FastAPI and Telegram and expose domain-level operations: server info, create/get session, submit prompt, list messages, interrupt, and event stream subscription. It must support configurable base URLs, HTTP Basic Auth, timeouts, and explicit communication errors; never log credentials. The abstract protocol in `projects/telegram-bot/src/telegram_supervisor/opencode_client.py` may be refined against this accepted contract.
+The supervisor's OpenCode client remains independent of FastAPI and Telegram and exposes domain-level operations: server info, list/create/get session, submit prompt, list messages, interrupt, and event stream subscription. It supports configurable base URLs, HTTP Basic Auth, timeouts, and explicit communication errors; credentials are never logged. Session operations are scoped to the selected project's client. Supervisor task records are only created for Telegram-requested tasks, never for externally created OpenCode sessions.
 
 ## Known Accepted Mock Limitations
 

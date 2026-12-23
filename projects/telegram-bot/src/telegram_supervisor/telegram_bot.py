@@ -25,8 +25,20 @@ from telegram_supervisor.commands import (
 from telegram_supervisor.config import Settings
 from telegram_supervisor.models import Task
 from telegram_supervisor.supervisor import Supervisor
+from telegram_supervisor.telegram_formatting import split_telegram_messages
 
 logger = logging.getLogger(__name__)
+
+TELEGRAM_PARSE_MODE = "HTML"
+
+
+async def _reply_in_chunks(
+    message: Any,
+    text: str,
+) -> None:
+    for chunk in split_telegram_messages(text):
+        if chunk:
+            await message.reply_text(chunk, parse_mode=TELEGRAM_PARSE_MODE)
 
 
 def build_application(settings: Settings, supervisor: Supervisor) -> Application:
@@ -44,10 +56,13 @@ def build_application(settings: Settings, supervisor: Supervisor) -> Application
             if not task.is_terminal:
                 return
             try:
-                await application_instance.bot.send_message(
-                    chat_id=task.requester_telegram_id,
-                    text=format_task_notification(task),
-                )
+                for chunk in split_telegram_messages(format_task_notification(task)):
+                    if chunk:
+                        await application_instance.bot.send_message(
+                            chat_id=task.requester_telegram_id,
+                            text=chunk,
+                            parse_mode=TELEGRAM_PARSE_MODE,
+                        )
             except Exception:
                 logger.exception(
                     "Failed to send Telegram notification for task %s",
@@ -73,7 +88,7 @@ def build_application(settings: Settings, supervisor: Supervisor) -> Application
             user_id=user_id,
             text=message.text,
         )
-        await message.reply_text(reply)
+        await _reply_in_chunks(message, reply)
 
     async def handle_unknown_command(
         update: Update,
@@ -94,7 +109,7 @@ def build_application(settings: Settings, supervisor: Supervisor) -> Application
             user_id=user_id,
             text=message.text,
         )
-        await message.reply_text(reply)
+        await _reply_in_chunks(message, reply)
 
     application = (
         Application.builder()

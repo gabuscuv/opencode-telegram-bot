@@ -72,3 +72,20 @@
   - Review whether the command surface and private-chat notification assumption match intended deployment.
   - `default_model` and `execution_timeout_seconds` remain configured but not yet applied by dispatch/monitoring; applying them requires a concrete model/timeout policy decision.
   - Validation against live Telegram and existing real OpenCode environments remains required before production use.
+
+## DEC-009 — Mixed assistant content, session inspection, and rich completion replies
+
+- **Status:** Accepted
+- **Date:** 2026-12-23
+- **Context:** Real OpenCode 2.6.7 assistant messages contain `reasoning` and `tool` content blocks in addition to `text`; restricting `content` to text caused `OpenCodeProtocolError` during successful completion retrieval. Users also need to inspect existing OpenCode sessions (including sessions created through the TUI) and receive useful completion summaries.
+- **Decision:**
+  - Model the 2.6.7 assistant content union (`text`, `reasoning`, `tool`) and documented message variants; preserve unknown content-block/message shapes as explicit unsupported markers with warnings, while continuing to reject malformed required fields with `OpenCodeProtocolError` field locations.
+  - Extend the existing client with `GET /api/session` session discovery and query parameters for session/message listing; route all session operations through the selected project's client. OpenCode remains the source of truth; do not add a session database.
+  - Add `/sessions`, `/session`, and `/history` commands with in-memory, user- and project-scoped numbered selections from the latest listing, plus full session IDs. Use configurable message limits and reverse descending API results for chronological display.
+  - On successful task completion, prioritize the final assistant text for `Task.result` and store a derived `Task.completion_report` with files, commands/tests, warnings, and incomplete-summary notes (SQLite schema migrates with an added nullable column). If message retrieval/parsing fails, keep the task `SUCCEEDED` and notify with an explicit incomplete-summary note while logging diagnostics.
+  - Improve `/start`, `/help`, `/projects`, `/status`, task acknowledgements, and terminal notifications; use Telegram HTML consistently, escape dynamic content, and split long replies under the Telegram message limit with tags rebalanced across chunks.
+- **Consequences:**
+  - Completion notifications are more detailed and resilient but do not persist full message histories.
+  - Session inspection is read-only and does not create or modify Supervisor task records.
+  - Inline-keyboard session callbacks and cursor-based history navigation are not implemented; numbered commands plus configurable limits provide the supported interaction.
+  - Live validation against existing OpenCode instances and Telegram remains required.

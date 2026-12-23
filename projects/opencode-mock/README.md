@@ -39,6 +39,7 @@ Do not attempt to reproduce the entire OpenCode API.
 | Operation | Endpoint | Success response |
 |---|---|---|
 | Server information | `GET /api/info` | `ServerInfo` directly (no `data` wrapper): `version`, `pid`, `hostname`, `urls`, `paths.tmp` |
+| Session listing | `GET /api/session` | `SessionsResponse` with `data` and `cursor: {"previous": null, "next": null}` |
 | Session creation | `POST /api/session` | `{"data": Session.Info}` |
 | Session retrieval | `GET /api/session/{sessionID}` | `{"data": Session.Info}` |
 | Session messages | `GET /api/session/{sessionID}/message` | `SessionMessagesResponse` with `data` and `cursor: {"previous": null, "next": null}` |
@@ -49,6 +50,7 @@ Do not attempt to reproduce the entire OpenCode API.
 Implemented behavior details:
 
 - Session IDs must start with `ses` (`^ses`). Invalid IDs return HTTP `400` `InvalidRequestError`; valid but unknown IDs return HTTP `404` `SessionNotFoundError`.
+- `GET /api/session` supports optional `limit`, `order` (`asc`/`desc`, default `desc`), `search` (case-insensitive title contains with `%`/`_` wildcards), `parentID` (`ses...` or `null`), `archived`, `directory`, `project`, and `subpath` query parameters. Non-null `cursor` values return HTTP `400` `InvalidCursorError`; pagination cursors are always `null`.
 - `POST /api/session` accepts the documented optional fields (`id`, `parentID`, `title`, `agent`, `model`, `location`, `metadata`, `permissions`). Reusing an existing `id` returns the existing session unchanged. Child sessions inherit the parent's location and unspecified properties.
 - `POST /api/session/{sessionID}/prompt` validates the documented request fields, including required `text`. The optional `id` must start with `msg_`. Reusing the same ID in the same session returns the original `Session.Inbox.User`; reusing it in another session or for another item returns HTTP `409` `ConflictError`.
 - Each session supports at most one active execution. A second prompt while busy returns HTTP `409` `ConflictError`.
@@ -195,6 +197,7 @@ uv run ruff format .
 Tests verify:
 
 - API request and response compatibility.
+- Session listing filters, ordering, limits, validation, and empty lists.
 - Session creation and retrieval, including idempotent IDs and child sessions.
 - Prompt acceptance, validation, idempotency, and busy-session conflicts.
 - Asynchronous execution and separation of acceptance from completion.
@@ -210,7 +213,8 @@ Tests do not depend on external services or real LLM providers.
 
 ## Known Limitations
 
-- Only the endpoint subset above is implemented; session list/delete/patch, fork, agents, shell, permissions, and other OpenCode routes are not.
+- Only the endpoint subset above is implemented; session delete/patch, fork, agents, shell, permissions, and other OpenCode routes are not.
+- Session listing inherits the session delete/patch/archive limitation: no session is archived in the in-memory mock, so `archived=true` returns an empty list.
 - Attachments in prompts are validated for the documented top-level shapes but are not materialized or stored in message payloads.
 - `resume: false` stores the inbox item and returns it without starting execution; that pending item is not automatically delivered by later prompts.
 - Message pagination cursors are always `null`; cursor-based pagination is not implemented.

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import AsyncIterator, Mapping, Sequence
 from types import TracebackType
-from typing import Any, Never, Protocol, Self, TypeVar, runtime_checkable
+from typing import Any, Literal, Never, Protocol, Self, TypeVar, runtime_checkable
 from urllib.parse import quote
 
 import httpx
@@ -24,8 +25,11 @@ from telegram_supervisor.opencode_models import (
     OpenCodeEvent,
     ServerInfo,
     SessionInfo,
+    SessionList,
     SessionMessages,
 )
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "HttpOpenCodeClient",
@@ -54,6 +58,22 @@ class OpenCodeClient(Protocol):
         """Retrieve server information and availability."""
         ...
 
+    async def list_sessions(
+        self,
+        *,
+        limit: int | None = None,
+        order: Literal["asc", "desc"] | None = None,
+        search: str | None = None,
+        parent_id: str | None = None,
+        archived: bool | None = None,
+        directory: str | None = None,
+        project: str | None = None,
+        subpath: str | None = None,
+        cursor: str | None = None,
+    ) -> SessionList:
+        """List sessions on the configured OpenCode instance."""
+        ...
+
     async def create_session(self, *, title: str | None = None) -> SessionInfo:
         """Create a session, optionally with a title."""
         ...
@@ -66,7 +86,15 @@ class OpenCodeClient(Protocol):
         """Submit a prompt and return the accepted inbox item."""
         ...
 
-    async def get_messages(self, session_id: str) -> SessionMessages:
+    async def get_messages(
+        self,
+        session_id: str,
+        *,
+        limit: int | None = None,
+        order: Literal["asc", "desc"] | None = None,
+        message_type: str | None = None,
+        cursor: str | None = None,
+    ) -> SessionMessages:
         """List session messages, including assistant and idle entries."""
         ...
 
@@ -292,6 +320,41 @@ class HttpOpenCodeClient:
         payload = await self._request_json("GET", "/api/info")
         return self._parse_model(ServerInfo, payload, context="server info response")
 
+    async def list_sessions(
+        self,
+        *,
+        limit: int | None = None,
+        order: Literal["asc", "desc"] | None = None,
+        search: str | None = None,
+        parent_id: str | None = None,
+        archived: bool | None = None,
+        directory: str | None = None,
+        project: str | None = None,
+        subpath: str | None = None,
+        cursor: str | None = None,
+    ) -> SessionList:
+        params: list[tuple[str, str]] = []
+        if limit is not None:
+            params.append(("limit", str(limit)))
+        if order is not None:
+            params.append(("order", order))
+        if search is not None:
+            params.append(("search", search))
+        if parent_id is not None:
+            params.append(("parentID", parent_id))
+        if archived is not None:
+            params.append(("archived", "true" if archived else "false"))
+        if directory is not None:
+            params.append(("directory", directory))
+        if project is not None:
+            params.append(("project", project))
+        if subpath is not None:
+            params.append(("subpath", subpath))
+        if cursor is not None:
+            params.append(("cursor", cursor))
+        payload = await self._request_json("GET", "/api/session", params=params or None)
+        return self._parse_model(SessionList, payload, context="session list response")
+
     async def create_session(self, *, title: str | None = None) -> SessionInfo:
         body: dict[str, Any] = {}
         if title is not None:
@@ -312,10 +375,45 @@ class HttpOpenCodeClient:
         data = self._require_data(payload, operation="send prompt")
         return self._parse_model(InboxUser, data, context="prompt acceptance response")
 
-    async def get_messages(self, session_id: str) -> SessionMessages:
+    async def get_messages(
+        self,
+        session_id: str,
+        *,
+        limit: int | None = None,
+        order: Literal["asc", "desc"] | None = None,
+        message_type: str | None = None,
+        cursor: str | None = None,
+    ) -> SessionMessages:
         path = self._session_path(session_id, "/message")
-        payload = await self._request_json("GET", path)
-        return self._parse_model(SessionMessages, payload, context="session messages response")
+        params: list[tuple[str, str]] = []
+        if limit is not None:
+            params.append(("limit", str(limit)))
+        if order is not None:
+            params.append(("order", order))
+        if message_type is not None:
+            params.append(("type", message_type))
+        if cursor is not None:
+            params.append(("cursor", cursor))
+        payload = await self._request_json("GET", path, params=params or None)
+        messages = self._parse_model(
+            SessionMessages,
+            payload,
+            context="session messages response",
+        )
+        unsupported_content = sorted(
+            {
+                content_type
+                for message in messages.assistant_messages
+                for content_type in message.unsupported_content_types
+            }
+        )
+        if unsupported_content:
+            logger.warning(
+                "Session %s contains unsupported assistant content block type(s): %s",
+                session_id,
+                ", ".join(unsupported_content),
+            )
+        return messages
 
     async def interrupt(self, session_id: str, *, resume: bool | None = None) -> bool:
         path = self._session_path(session_id, "/interrupt")

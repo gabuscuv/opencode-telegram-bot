@@ -26,20 +26,24 @@ It does not implement the development work itself. OpenCode agents remain respon
 Implemented:
 
 - Environment-based configuration loading and validation with `pydantic-settings`.
-- Internal project configuration and task models with the documented lifecycle states and explicit transition validation, including persisted assistant result and error fields.
-- SQLite task persistence using Python's standard `sqlite3` module.
+- Internal project configuration and task models with the documented lifecycle states and explicit transition validation, including persisted assistant result, derived completion report, and error fields.
+- SQLite task persistence using Python's standard `sqlite3` module (with backward-compatible schema migration for `completion_report`).
 - Telegram user allowlist authorization logic, independent of Telegram network calls.
-- OpenCode HTTPX client (`HttpOpenCodeClient`) implementing the accepted OpenCode 2.6.7 subset: server info, session create/get, prompt acceptance, message retrieval, interruption, and SSE event subscription.
-- Async supervisor core with per-project FIFO queues, one active task per project, concurrent execution across projects, dispatch, lifecycle monitoring, interruption/cancellation, reconnect/reconciliation, and startup recovery.
-- Telegram command parsing/handling (`/help`, `/projects`, `/task`, `/status`, `/cancel`) with authorization enforced before every command, plus thin python-telegram-bot wiring and terminal notifications.
+- OpenCode HTTPX client (`HttpOpenCodeClient`) implementing the accepted OpenCode 2.6.7 subset: server info, session list/create/get, prompt acceptance, message retrieval (with limit/order/type/cursor parameters), interruption, and SSE event subscription.
+- Typed message parsing for user, assistant (text, reasoning, tool blocks with text/file output, tolerant unknown-block preservation), idle, system, synthetic, skill, shell, compaction, agent/model/location switch, and unknown message variants.
+- Async supervisor core with per-project FIFO queues, one active task per project, concurrent execution across projects, dispatch, lifecycle monitoring, interruption/cancellation, reconnect/reconciliation, startup recovery, project availability probing, and read-only session/history routing.
+- Completion processing that prioritizes the final assistant response, extracts files, commands/tests, errors, warnings, and incomplete-summary notes from session history, and never fails a succeeded task because message retrieval/parsing failed.
+- Telegram command parsing/handling (`/start`, `/help`, `/projects`, `/task`, `/status`, `/cancel`, `/sessions`, `/session`, `/history`) with authorization enforced before every command, HTML escaping, long-message splitting, numbered per-user/per-project session selection, and thin python-telegram-bot wiring with completion notifications.
 - Entry point that validates configuration on `--check-config`, or starts Telegram polling with clean supervisor/store shutdown on normal invocation.
 
 Known limitations:
 
 - Validated against the local `opencode-mock`; not yet validated against live real OpenCode instances.
-- `default_model`, `execution_timeout_seconds`, and SQLite metadata beyond the task row are configured/stored but not yet used by dispatch/monitoring.
+- `default_model` and `execution_timeout_seconds` are configured/stored but not yet used by dispatch/monitoring.
 - Telegram replies/notifications assume private chats where the requester's Telegram user ID equals the chat ID. Group-chat chat IDs are not stored.
-- The client's accepted message model covers user, assistant, and idle variants emitted by the mock; other message variants from a full OpenCode server are not modeled yet.
+- Session selection uses typed session numbers scoped to the authorized user and project plus full session IDs; inline-keyboard callbacks are not implemented.
+- Message history pagination exposes configurable limits (up to 50 messages) rather than cursor navigation; OpenCode remains the source of truth for sessions and message history.
+- Tool names/input shapes beyond the 2.6.7 contract are inspected heuristically for files/commands; unknown assistant content blocks are preserved as unsupported markers and reported as warnings rather than silently discarded.
 - No web dashboard, Docker lifecycle management, direct workspace access, or autonomous task generation.
 
 ## Design Principles
@@ -113,16 +117,21 @@ Prompt submission acceptance must be distinguished from actual task completion.
 | Client method | HTTP operation | Parsed result |
 |---|---|---|
 | `get_server_info` | `GET /api/info` | `ServerInfo` direct object |
+| `list_sessions` | `GET /api/session` (optional `limit`, `order`, `search`, `parentID`, `archived`, `directory`, `project`, `subpath`, `cursor`) | `SessionList` from `{"data": [...], "cursor": ...}` |
 | `create_session(title=...)` | `POST /api/session` with `{}` or `{"title": ...}` | `SessionInfo` from `{"data": ...}` |
 | `get_session` | `GET /api/session/{sessionID}` | `SessionInfo` including optional `outcome` |
 | `send_prompt` | `POST /api/session/{sessionID}/prompt` with `{"text": prompt}` | `InboxUser` acceptance from `{"data": ...}`; not completion |
-| `get_messages` | `GET /api/session/{sessionID}/message` | `SessionMessages` with typed messages and cursor |
+| `get_messages` | `GET /api/session/{sessionID}/message` (optional `limit`, `order`, `type`, `cursor`) | `SessionMessages` with typed messages and cursor |
 | `interrupt(resume=...)` | `POST /api/session/{sessionID}/interrupt`, optional `resume=true\|false` | Direct `interrupted` boolean |
 | `subscribe_events(types=...)` | `GET /api/event`, optional comma-separated `types` filter | Async iterator of `OpenCodeEvent` |
 
 Details:
 
-- Messages include typed user, assistant, and idle variants. `AssistantMessage.text` joins assistant text parts; `SessionMessages.assistant_texts` and `latest_idle` provide convenient extraction of reply text and idle outcome/error.
+- Assistant messages support the 2.6.7 content-block union: `text`, `reasoning`, and `tool` blocks. Tool states accept streaming/running/completed/error payloads with text/file output. `AssistantMessage.text` joins only ordinary text blocks; `reasoning_text`, `tool_parts`, and `unsupported_content_types` expose non-text content.
+- Unknown assistant content-block types and unknown session message variants are preserved as unsupported markers (with warnings for content blocks) instead of failing the whole response. Malformed required fields still raise `OpenCodeProtocolError` with the validation location.
+- `user`, `assistant`, `idle`, `system`, `synthetic`, `skill`, `shell`, `compaction`, `agent-switched`, `model-switched`, and `location-switched` message variants are modeled; `SessionMessages.assistant_texts` and `latest_idle` remain convenience properties.
+- Session operations are routed through the client for the selected project only. Session metadata/message history remain in OpenCode; the supervisor stores only task metadata and derived completion details.
+- Completion handling prioritizes the final assistant text, extracts modified files, commands/tests and outcomes, tool/session warnings, and records an explicit incomplete-summary note when the final response is unavailable. A message retrieval/parsing failure logs diagnostics and never fails an otherwise succeeded task.
 - SSE frames are parsed from standard `id`/`event`/`data` fields. `OpenCodeEvent` exposes `id`, `type`, `data`, optional `created`/`durable`/`location`, and `session_id`/`error` helpers.
 - Errors are explicit: `OpenCodeError` base, `OpenCodeConnectionError`, `OpenCodeTimeoutError`, `OpenCodeHTTPError` (preserving `status_code`, `tag`, `message`, and parsed `body`), and `OpenCodeProtocolError` for malformed responses or SSE frames.
 - Basic Auth is used only when both project `username` and `password` are configured. Credentials and authorization headers are never included in exception messages or client reprs.
@@ -133,9 +142,10 @@ Details:
 
 `Supervisor` (in `telegram_supervisor.supervisor`) coordinates tasks independently of Telegram:
 
-- Construction: `Supervisor(projects_or_settings, store, *, client_factory=None, on_task_change=None, reconnect_delay=0.5)`. The default client factory builds one `HttpOpenCodeClient` per `ProjectConfig`. Use `async with supervisor:` or `await start()`/`await shutdown()`, then `submit_task`, `get_task`, `list_tasks`, `cancel_task`/`request_interrupt`, and `wait_for_task`. Read-only lookups (`get_task`, `list_tasks`, `list_projects`) are synchronous; lifecycle and task actions are asynchronous.
+- Construction: `Supervisor(projects_or_settings, store, *, client_factory=None, on_task_change=None, reconnect_delay=0.5)`. The default client factory builds one `HttpOpenCodeClient` per `ProjectConfig`. Use `async with supervisor:` or `await start()`/`await shutdown()`, then `submit_task`, `get_task`, `list_tasks`, `cancel_task`/`request_interrupt`, and `wait_for_task`. Read-only lookups (`get_task`, `get_task_by_session`, `list_tasks`, `list_projects`) are synchronous; lifecycle, task actions, availability probing (`project_statuses`), and session inspection (`list_sessions`, `get_session`, `get_messages`) are asynchronous.
+- **Session inspection:** `list_sessions(project_id, ...)`, `get_session(project_id, session_id)`, and `get_messages(project_id, session_id, ...)` route to that project's configured OpenCode client only. They never fabricate supervisor tasks for externally created sessions; `get_task_by_session` identifies matching supervisor tasks when they exist.
 - **Per-project execution:** each project has one FIFO queue and one active execution slot. Different projects run concurrently in independent asyncio worker tasks; queued tasks in the same project wait until the active task reaches and persists a terminal state.
-- **Dispatch and monitoring:** `QUEUED -> DISPATCHING`, create session and store its ID, subscribe to `/api/event` and wait for the initial event before `send_prompt`, then monitor events for the task's session ID. `session.execution.started` transitions to `RUNNING`; terminal events finalize `SUCCEEDED` (with assistant reply stored as `result`), `FAILED` (with structured error text), or `INTERRUPTED`.
+- **Dispatch and monitoring:** `QUEUED -> DISPATCHING`, create session and store its ID, subscribe to `/api/event` and wait for the initial event before `send_prompt`, then monitor events for the task's session ID. `session.execution.started` transitions to `RUNNING`; terminal events finalize `SUCCEEDED` (final assistant text stored as `result`, derived details stored as `completion_report`), `FAILED` (with structured error text), or `INTERRUPTED`.
 - **Reconnect/reconciliation:** stream end, `session.idle`, or disconnect triggers reconciliation through `get_session`/`get_messages`. Communication failures during reconciliation retry with `reconnect_delay` without releasing the active slot or falsely marking task terminal.
 - **Interruption/cancellation:** `/cancel` or `cancel_task` cancels `QUEUED` tasks without dispatch and interrupts `RUNNING` tasks (`RUNNING -> INTERRUPTING`, then `INTERRUPTED` confirmed by events or reconciliation). If interruption is rejected or fails, status reverts to `RUNNING` and monitoring continues. Cancelling a task in `DISPATCHING` is rejected because the lifecycle defines no transition; interrupting terminal tasks raises a clear state error.
 - **Restart recovery:** queued tasks are re-enqueued FIFO by creation time; persisted `DISPATCHING` tasks are failed as "outcome unknown after restart" without redispatching the prompt; active `RUNNING`/`INTERRUPTING` tasks with session IDs are reconciled or reattached to monitoring. If OpenCode is unreachable, status and slot are held and reconciliation retries rather than redispatching.
@@ -148,13 +158,17 @@ Commands are parsed/authorized by `telegram_supervisor.commands.CommandService` 
 
 | Command | Behavior |
 |---|---|
-| `/help` | Show available commands and usage. |
-| `/projects` | List configured project IDs. |
+| `/start` | Welcome message and quick guide to projects, tasks, status, cancel, sessions, and history. |
+| `/help` | Organized command reference with examples (projects, task management, session inspection). |
+| `/projects` | Probe configured OpenCode instances for reachability/version and show active/queued task counts per project. |
 | `/task <project> <prompt>` | Queue a user-requested task for a configured project. |
-| `/status <task_id>` | Show task ID, project, status, outcome, result, and error. |
-| `/cancel <task_id>` | Cancel a queued task or interrupt a running task. |
+| `/status [task_id]` | Show one task (ID, project, status, prompt, timestamps, session, result/details, error) or list the user's recent tasks. |
+| `/cancel <task_id>` | Cancel a queued task or interrupt a running task (owner-scoped). |
+| `/sessions <project> [limit]` | List recent sessions for that project's OpenCode instance, with title, updated time, ID, origin, and outcome. |
+| `/session <project> <session_id\|number>` | Show session metadata and a useful summary (final response, files, commands/tests, warnings/incomplete note). |
+| `/history <project> <session_id\|number> [limit]` | Show the latest messages in chronological order with readable text, reasoning, tool/file content, and timestamps. |
 
-Every command checks the authorized Telegram user allowlist first; unauthorized or missing users receive a denial and cause no supervisor action. Unknown projects list available projects, and invalid/missing arguments return clear usage or validation messages. Terminal notifications are sent to the requesting user ID as the chat ID (private-chat assumption).
+Every command checks the authorized Telegram user allowlist first; unauthorized or missing users receive a denial and cause no supervisor action. All replies/notifications use Telegram HTML parse mode with escaped dynamic content and are split into multiple messages when longer than the Telegram limit. Unknown projects list available projects, and invalid/missing arguments return clear usage or validation messages. `/sessions` results are numbered in memory per authorized user and project so `/session` and `/history` can accept a number; this selection is not persisted and never crosses users or projects. Terminal notifications are sent to the requesting user ID as the chat ID (private-chat assumption). A queued-task acknowledgement is sent immediately and one detailed terminal notification is sent on completion/failure/interruption/cancellation.
 
 ## Configuration
 
@@ -204,15 +218,19 @@ projects/telegram-bot/
 │   ├── models.py           # Task model and lifecycle transitions
 │   ├── opencode_client.py  # OpenCode protocol and HTTPX client
 │   ├── opencode_errors.py  # Explicit OpenCode client exceptions
+│   ├── opencode_client.py  # OpenCode protocol and HTTPX client
+│   ├── opencode_errors.py  # Explicit OpenCode client exceptions
 │   ├── opencode_models.py  # Typed OpenCode response/event models
 │   ├── persistence.py      # SQLite TaskStore
-│   ├── supervisor.py       # Queues, dispatcher, monitor, recovery
-│   └── telegram_bot.py     # Thin python-telegram-bot wiring
+│   ├── session_history.py  # Completion analysis and readable message history
+│   ├── supervisor.py       # Queues, dispatcher, monitor, recovery, session access
+│   ├── telegram_bot.py     # Thin python-telegram-bot wiring
+│   └── telegram_formatting.py # HTML escaping and long-message splitting
 ├── tests/
 └── uv.lock
 ```
 
-Task persistence stores only task/session metadata and results/errors; it does not store full OpenCode event histories or message content.
+Task persistence stores task/session metadata, results/errors, and the derived completion report; it does not store full OpenCode event histories or message content.
 
 ## Technology Stack
 
@@ -279,7 +297,7 @@ uv run ruff format .
 
 The supervisor is testable without running real OpenCode instances or a Telegram connection.
 
-Unit tests use `httpx.MockTransport` and a deterministic in-memory OpenCode client fake. Coverage includes configuration validation, secret masking/redaction, authorization, task lifecycle models, SQLite persistence round-trips, FIFO queues, per-project serialization, cross-project concurrency, dispatch/monitoring events, failure/timeout/no-retry behavior, interruption/cancellation, disconnect reconciliation, callback failure handling, shutdown cleanup, restart recovery, command parsing/service behavior, application handler registration, and the OpenCode HTTP/SSE client contracts.
+Unit tests use `httpx.MockTransport` and a deterministic in-memory OpenCode client fake. Coverage includes configuration validation, secret masking/redaction, authorization, task lifecycle models, SQLite persistence round-trips/schema migration, FIFO queues, per-project serialization, cross-project concurrency, dispatch/monitoring events, failure/timeout/no-retry behavior, interruption/cancellation, disconnect reconciliation, callback failure handling, shutdown cleanup, restart recovery, command parsing/service behavior, project availability reporting, numbered session selection/scoping, session list/session/history formatting and limits, mixed/non-text message parsing and completion extraction, retrieval failure resilience, HTML escaping and multi-message splitting, application handler registration, and the OpenCode HTTP/SSE client contracts.
 
 Live mock integration tests are in `tests/test_mock_integration.py` and are skipped unless `OPENCODE_MOCK_BASE_URL` is set. Run the mock separately with admin enabled for scenario selection (use a non-zero slow delay so concurrency can be observed), then run the integration tests:
 

@@ -15,6 +15,7 @@ from telegram_supervisor.opencode_models import (
     OpenCodeEvent,
     ServerInfo,
     SessionInfo,
+    SessionList,
     SessionMessages,
 )
 from telegram_supervisor.persistence import TaskStore
@@ -71,6 +72,9 @@ class FakeSession:
     reply_text: str | None = None
     idle_outcome: str | None = None
     idle_error: dict[str, str] | None = None
+    created_at: float = 1.0
+    updated_at: float = 2.0
+    messages: list[dict[str, Any]] | None = None
 
 
 class FakeOpenCodeClient:
@@ -83,18 +87,24 @@ class FakeOpenCodeClient:
         self.prompt_calls: list[tuple[str, str]] = []
         self.get_session_calls: list[str] = []
         self.get_messages_calls: list[str] = []
+        self.get_messages_queries: list[dict[str, Any]] = []
+        self.list_sessions_calls: list[dict[str, Any]] = []
         self.interrupt_calls: list[str] = []
         self.subscribe_calls = 0
         self.closed_streams = 0
         self.closed = False
 
+        self.server_info_errors: deque[BaseException | None] = deque()
+        self.server_info_always_error: BaseException | None = None
         self.create_session_errors: deque[BaseException | None] = deque()
         self.prompt_errors: deque[BaseException | None] = deque()
         self.get_session_errors: deque[BaseException | None] = deque()
         self.get_messages_errors: deque[BaseException | None] = deque()
+        self.list_sessions_errors: deque[BaseException | None] = deque()
         self.interrupt_errors: deque[BaseException | None] = deque()
         self.get_session_always_error: BaseException | None = None
         self.get_messages_always_error: BaseException | None = None
+        self.list_sessions_always_error: BaseException | None = None
         self.interrupt_result = True
         self.auto_complete_interrupt = True
         self.create_session_gate: asyncio.Event | None = None
@@ -140,14 +150,16 @@ class FakeOpenCodeClient:
                     "reasoning": 0.0,
                     "cache": {"read": 0.0, "write": 0.0},
                 },
-                "time": {"created": 1.0, "updated": 2.0},
+                "time": {"created": session.created_at, "updated": session.updated_at},
                 "location": {"directory": "/tmp/fake-opencode"},
                 "title": session.title,
                 "outcome": session.outcome,
             }
         )
 
-    def _session_messages(self, session: FakeSession) -> SessionMessages:
+    def _session_message_dicts(self, session: FakeSession) -> list[dict[str, Any]]:
+        if session.messages is not None:
+            return [dict(item) for item in session.messages]
         messages: list[dict[str, Any]] = []
         for index, prompt in enumerate(session.user_prompts, start=1):
             messages.append(
@@ -179,6 +191,23 @@ class FakeOpenCodeClient:
             if session.idle_error is not None:
                 idle["error"] = session.idle_error
             messages.append(idle)
+        return messages
+
+    def _session_messages(
+        self,
+        session: FakeSession,
+        *,
+        limit: int | None = None,
+        order: str | None = None,
+        message_type: str | None = None,
+    ) -> SessionMessages:
+        messages = self._session_message_dicts(session)
+        if message_type is not None:
+            messages = [message for message in messages if message.get("type") == message_type]
+        if order == "desc":
+            messages.reverse()
+        if limit is not None:
+            messages = messages[:limit]
         return SessionMessages.model_validate(
             {
                 "data": messages,
@@ -285,12 +314,63 @@ class FakeOpenCodeClient:
         self.emit_event(session_id, "session.idle", {"sessionID": session_id})
 
     async def get_server_info(self) -> ServerInfo:
+        self._maybe_raise(self.server_info_errors, self.server_info_always_error)
         return ServerInfo.model_validate(
             {
                 "version": "2.6.7",
                 "pid": 1,
                 "urls": [],
                 "paths": {"tmp": "/tmp"},
+            }
+        )
+
+    async def list_sessions(
+        self,
+        *,
+        limit: int | None = None,
+        order: str | None = "desc",
+        search: str | None = None,
+        parent_id: str | None = None,
+        archived: bool | None = None,
+        directory: str | None = None,
+        project: str | None = None,
+        subpath: str | None = None,
+        cursor: str | None = None,
+    ) -> SessionList:
+        self.list_sessions_calls.append(
+            {
+                "limit": limit,
+                "order": order,
+                "search": search,
+                "parent_id": parent_id,
+                "archived": archived,
+                "directory": directory,
+                "project": project,
+                "subpath": subpath,
+                "cursor": cursor,
+            }
+        )
+        self._maybe_raise(self.list_sessions_errors, self.list_sessions_always_error)
+        sessions = list(self.sessions.values())
+        if search is not None:
+            needle = search.casefold()
+            sessions = [
+                session
+                for session in sessions
+                if session.title is not None and needle in session.title.casefold()
+            ]
+        reverse = (order or "desc") == "desc"
+        sessions.sort(
+            key=lambda session: (session.updated_at, session.created_at, session.id),
+            reverse=reverse,
+        )
+        if limit is not None:
+            sessions = sessions[:limit]
+        data = [self._session_info(session).model_dump(by_alias=True) for session in sessions]
+        return SessionList.model_validate(
+            {
+                "data": data,
+                "cursor": {"previous": None, "next": None},
             }
         )
 
@@ -326,10 +406,32 @@ class FakeOpenCodeClient:
             }
         )
 
-    async def get_messages(self, session_id: str) -> SessionMessages:
+    async def get_messages(
+        self,
+        session_id: str,
+        *,
+        limit: int | None = None,
+        order: str | None = None,
+        message_type: str | None = None,
+        cursor: str | None = None,
+    ) -> SessionMessages:
         self.get_messages_calls.append(session_id)
+        self.get_messages_queries.append(
+            {
+                "limit": limit,
+                "order": order,
+                "message_type": message_type,
+                "cursor": cursor,
+            }
+        )
         self._maybe_raise(self.get_messages_errors, self.get_messages_always_error)
-        return self._session_messages(self._require_session(session_id))
+        session = self._require_session(session_id)
+        return self._session_messages(
+            session,
+            limit=limit,
+            order=order,
+            message_type=message_type,
+        )
 
     async def interrupt(self, session_id: str, *, resume: bool | None = None) -> bool:
         self.interrupt_calls.append(session_id)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -183,6 +184,60 @@ class MockState:
         if session is None:
             raise ApiError(404, session_not_found_error(session_id))
         return session
+
+    @staticmethod
+    def _matches_search(pattern: str, value: str) -> bool:
+        pieces: list[str] = [".*"]
+        for character in pattern:
+            if character == "%":
+                pieces.append(".*")
+            elif character == "_":
+                pieces.append(".")
+            else:
+                pieces.append(re.escape(character))
+        pieces.append(".*")
+        return re.fullmatch("".join(pieces), value, flags=re.IGNORECASE) is not None
+
+    def list_sessions(
+        self,
+        *,
+        limit: int | None = None,
+        order: str = "desc",
+        search: str | None = None,
+        parent_id: str | None = None,
+        root_only: bool = False,
+        archived: bool | None = None,
+        directory: str | None = None,
+        project: str | None = None,
+        subpath: str | None = None,
+    ) -> list[MockSession]:
+        sessions = list(self.sessions.values())
+        if search is not None:
+            sessions = [
+                session
+                for session in sessions
+                if session.title is not None and self._matches_search(search, session.title)
+            ]
+        if root_only:
+            sessions = [session for session in sessions if session.parent_id is None]
+        elif parent_id is not None:
+            sessions = [session for session in sessions if session.parent_id == parent_id]
+        if archived is True:
+            sessions = []
+        if directory is not None:
+            sessions = [session for session in sessions if session.location.directory == directory]
+        if project is not None:
+            sessions = [session for session in sessions if session.project_id == project]
+        if subpath is not None:
+            # The mock does not create sessions at a project subpath.
+            sessions = []
+        sessions.sort(
+            key=lambda session: (session.updated, session.created, session.id),
+            reverse=order == "desc",
+        )
+        if limit is not None:
+            sessions = sessions[:limit]
+        return sessions
 
     def create_session(self, request: SessionCreateRequest) -> MockSession:
         if request.id is not None and request.id in self.sessions:

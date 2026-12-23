@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 
 class _ResponseModel(BaseModel):
@@ -43,6 +43,10 @@ class PermissionRule(_ResponseModel):
 class SessionTime(_ResponseModel):
     created: float
     updated: float
+    busy: float | None = None
+    idle: float | None = None
+    viewed: float | None = None
+    archived: float | None = None
 
 
 class TokenCache(_ResponseModel):
@@ -63,8 +67,8 @@ class SessionInfo(_ResponseModel):
     project_id: str = Field(alias="projectID")
     agent: str | None = None
     model: ModelRef | None = None
-    cost: float
-    tokens: TokenUsage
+    cost: float = 0.0
+    tokens: TokenUsage = Field(default_factory=TokenUsage)
     outcome: Literal["succeeded", "failed", "interrupted"] | None = None
     time: SessionTime
     title: str | None = None
@@ -75,6 +79,14 @@ class SessionInfo(_ResponseModel):
 
 class CreatedTime(_ResponseModel):
     created: float
+
+
+class MessageTime(_ResponseModel):
+    created: float
+    first_token: float | None = Field(default=None, alias="firstToken")
+    streamed: float | None = None
+    ran: float | None = None
+    completed: float | None = None
 
 
 class UserPayload(_ResponseModel):
@@ -96,9 +108,132 @@ class StructuredError(_ResponseModel):
     message: str
 
 
+# --- Assistant content blocks -------------------------------------------------
+
+
 class AssistantTextPart(_ResponseModel):
     type: Literal["text"]
     text: str
+
+
+class AssistantReasoningPart(_ResponseModel):
+    type: Literal["reasoning"]
+    text: str
+    time: MessageTime | None = None
+
+
+class ToolTextPart(_ResponseModel):
+    type: Literal["text"]
+    text: str
+
+
+class ToolFilePart(_ResponseModel):
+    type: Literal["file"]
+    uri: str
+    mime: str
+    name: str | None = None
+
+
+class UnsupportedToolContentPart(_ResponseModel):
+    """Preserves a non-text tool output block that is not in the 2.6.7 subset."""
+
+    type: str
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+def _parse_tool_content_part(value: Any) -> Any:
+    if isinstance(value, BaseModel):
+        return value
+    if not isinstance(value, dict):
+        raise ValueError("tool content block must be an object")
+    block_type = value.get("type")
+    if not isinstance(block_type, str) or not block_type:
+        raise ValueError("tool content block is missing a string 'type'")
+    if block_type == "text":
+        return ToolTextPart.model_validate(value)
+    if block_type == "file":
+        return ToolFilePart.model_validate(value)
+    return UnsupportedToolContentPart(type=block_type, raw=dict(value))
+
+
+ToolContentPart = Annotated[
+    ToolTextPart | ToolFilePart | UnsupportedToolContentPart,
+    BeforeValidator(_parse_tool_content_part),
+]
+
+
+class AssistantToolState(_ResponseModel):
+    """Tolerant representation of the documented tool-state variants."""
+
+    status: str
+    input: Any = None
+    metadata: dict[str, Any] | None = None
+    content: list[ToolContentPart] = Field(default_factory=list)
+    error: StructuredError | None = None
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def _default_content(cls, value: Any) -> Any:
+        return [] if value is None else value
+
+
+class AssistantToolPart(_ResponseModel):
+    type: Literal["tool"]
+    id: str
+    name: str
+    executed: bool | None = None
+    state: AssistantToolState
+    time: MessageTime | None = None
+
+    @property
+    def status(self) -> str:
+        return self.state.status
+
+    @property
+    def output_text(self) -> str:
+        return "\n".join(
+            part.text for part in self.state.content if isinstance(part, ToolTextPart) and part.text
+        )
+
+    @property
+    def output_files(self) -> list[ToolFilePart]:
+        return [part for part in self.state.content if isinstance(part, ToolFilePart)]
+
+
+class UnsupportedAssistantContentPart(_ResponseModel):
+    """Preserves an assistant content block whose type is outside the contract subset."""
+
+    type: str
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+def _parse_assistant_content_part(value: Any) -> Any:
+    if isinstance(value, BaseModel):
+        return value
+    if not isinstance(value, dict):
+        raise ValueError("assistant content block must be an object")
+    block_type = value.get("type")
+    if not isinstance(block_type, str) or not block_type:
+        raise ValueError("assistant content block is missing a string 'type'")
+    if block_type == "text":
+        return AssistantTextPart.model_validate(value)
+    if block_type == "reasoning":
+        return AssistantReasoningPart.model_validate(value)
+    if block_type == "tool":
+        return AssistantToolPart.model_validate(value)
+    return UnsupportedAssistantContentPart(type=block_type, raw=dict(value))
+
+
+AssistantContentPart = Annotated[
+    AssistantTextPart
+    | AssistantReasoningPart
+    | AssistantToolPart
+    | UnsupportedAssistantContentPart,
+    BeforeValidator(_parse_assistant_content_part),
+]
+
+
+# --- Session messages ---------------------------------------------------------
 
 
 class UserMessage(_ResponseModel):
@@ -114,18 +249,37 @@ class UserMessage(_ResponseModel):
 
 class AssistantMessage(_ResponseModel):
     id: str
-    time: CreatedTime
+    time: MessageTime
     type: Literal["assistant"] = "assistant"
     agent: str
     model: ModelRef
-    content: list[AssistantTextPart]
+    content: list[AssistantContentPart]
     finish: str | None = None
+    metadata: dict[str, Any] | None = None
+    error: StructuredError | None = None
+    cost: float | None = None
 
     @property
     def text(self) -> str:
-        """Return the concatenated assistant reply text."""
+        """Return concatenated ordinary text blocks (not reasoning/tool output)."""
 
-        return "".join(part.text for part in self.content)
+        return "".join(part.text for part in self.content if isinstance(part, AssistantTextPart))
+
+    @property
+    def reasoning_text(self) -> str:
+        return "\n".join(
+            part.text for part in self.content if isinstance(part, AssistantReasoningPart)
+        )
+
+    @property
+    def tool_parts(self) -> list[AssistantToolPart]:
+        return [part for part in self.content if isinstance(part, AssistantToolPart)]
+
+    @property
+    def unsupported_content_types(self) -> list[str]:
+        return [
+            part.type for part in self.content if isinstance(part, UnsupportedAssistantContentPart)
+        ]
 
 
 class IdleMessage(_ResponseModel):
@@ -136,9 +290,128 @@ class IdleMessage(_ResponseModel):
     error: StructuredError | None = None
 
 
+class SystemMessage(_ResponseModel):
+    id: str
+    time: CreatedTime
+    type: Literal["system"] = "system"
+    text: str
+    description: str | None = None
+
+
+class SyntheticMessage(_ResponseModel):
+    id: str
+    time: CreatedTime
+    type: Literal["synthetic"] = "synthetic"
+    text: str
+    description: str | None = None
+
+
+class SkillMessage(_ResponseModel):
+    id: str
+    time: CreatedTime
+    type: Literal["skill"] = "skill"
+    skill: str
+    name: str
+    text: str
+
+
+class ShellMessage(_ResponseModel):
+    id: str
+    time: MessageTime
+    type: Literal["shell"] = "shell"
+    shell_id: str = Field(alias="shellID")
+    command: str
+    status: str
+    exit_code: int | str | None = Field(default=None, alias="exit")
+    output: dict[str, Any] | None = None
+
+
+class CompactionMessage(_ResponseModel):
+    id: str
+    time: CreatedTime
+    type: Literal["compaction"] = "compaction"
+    status: str
+    reason: str | None = None
+    summary: str | None = None
+    error: StructuredError | None = None
+
+
+class AgentSwitchedMessage(_ResponseModel):
+    id: str
+    time: CreatedTime
+    type: Literal["agent-switched"] = "agent-switched"
+    agent: str
+    previous: str | None = None
+
+
+class ModelSwitchedMessage(_ResponseModel):
+    id: str
+    time: CreatedTime
+    type: Literal["model-switched"] = "model-switched"
+    model: ModelRef
+    previous: ModelRef | None = None
+
+
+class LocationSwitchedMessage(_ResponseModel):
+    id: str
+    time: CreatedTime
+    type: Literal["location-switched"] = "location-switched"
+    location: LocationRef
+    project_id: str | None = Field(default=None, alias="projectID")
+    subpath: str | None = None
+    previous: dict[str, Any] | None = None
+
+
+class UnsupportedMessage(_ResponseModel):
+    id: str | None = None
+    time: MessageTime | None = None
+    type: str
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+_MESSAGE_MODELS: dict[str, type[_ResponseModel]] = {
+    "user": UserMessage,
+    "assistant": AssistantMessage,
+    "idle": IdleMessage,
+    "system": SystemMessage,
+    "synthetic": SyntheticMessage,
+    "skill": SkillMessage,
+    "shell": ShellMessage,
+    "compaction": CompactionMessage,
+    "agent-switched": AgentSwitchedMessage,
+    "model-switched": ModelSwitchedMessage,
+    "location-switched": LocationSwitchedMessage,
+}
+
+
+def _parse_session_message(value: Any) -> Any:
+    if isinstance(value, BaseModel):
+        return value
+    if not isinstance(value, dict):
+        raise ValueError("session message must be an object")
+    message_type = value.get("type")
+    if not isinstance(message_type, str) or not message_type:
+        raise ValueError("session message is missing a string 'type'")
+    model_type = _MESSAGE_MODELS.get(message_type)
+    if model_type is None:
+        return UnsupportedMessage(type=message_type, raw=dict(value))
+    return model_type.model_validate(value)
+
+
 SessionMessage = Annotated[
-    UserMessage | AssistantMessage | IdleMessage,
-    Field(discriminator="type"),
+    UserMessage
+    | AssistantMessage
+    | IdleMessage
+    | SystemMessage
+    | SyntheticMessage
+    | SkillMessage
+    | ShellMessage
+    | CompactionMessage
+    | AgentSwitchedMessage
+    | ModelSwitchedMessage
+    | LocationSwitchedMessage
+    | UnsupportedMessage,
+    BeforeValidator(_parse_session_message),
 ]
 
 
@@ -152,10 +425,14 @@ class SessionMessages(_ResponseModel):
     cursor: MessageCursor
 
     @property
-    def assistant_texts(self) -> list[str]:
-        """Return reply texts from all assistant messages in listing order."""
+    def assistant_messages(self) -> list[AssistantMessage]:
+        return [message for message in self.data if isinstance(message, AssistantMessage)]
 
-        return [message.text for message in self.data if isinstance(message, AssistantMessage)]
+    @property
+    def assistant_texts(self) -> list[str]:
+        """Return non-empty reply texts from assistant messages in listing order."""
+
+        return [message.text for message in self.assistant_messages if message.text]
 
     @property
     def latest_idle(self) -> IdleMessage | None:
@@ -163,6 +440,15 @@ class SessionMessages(_ResponseModel):
 
         idle_messages = [message for message in self.data if isinstance(message, IdleMessage)]
         return idle_messages[-1] if idle_messages else None
+
+
+class SessionList(_ResponseModel):
+    data: list[SessionInfo]
+    cursor: MessageCursor
+
+
+# Alternate descriptive name for callers.
+SessionsResponse = SessionList
 
 
 class EventDurable(_ResponseModel):

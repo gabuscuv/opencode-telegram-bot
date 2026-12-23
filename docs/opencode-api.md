@@ -17,6 +17,7 @@ Both the mock and the supervisor HTTP client implement only the operations requi
 | Operation | Method and path |
 |---|---|
 | Server information | `GET /api/info` |
+| List sessions | `GET /api/session` |
 | Create session | `POST /api/session` |
 | Get session | `GET /api/session/{sessionID}` |
 | List session messages | `GET /api/session/{sessionID}/message` |
@@ -27,11 +28,14 @@ Both the mock and the supervisor HTTP client implement only the operations requi
 Key contract details:
 
 - `GET /api/info` and `POST /api/session/{sessionID}/interrupt` return their objects directly.
-- Session, message-list, and prompt responses wrap payloads in `{"data": ...}`.
+- Session, session-list, message-list, and prompt responses wrap payloads in `{"data": ...}`; list responses also include `cursor: {"previous": ..., "next": ...}`.
+- `GET /api/session` supports `limit`, `order` (`asc`/`desc`), `search`, `parentID`, `archived`, `directory`, `project`, `subpath`, and cursor parameters. The supervisor uses `limit`/`order` for recent sessions; pagination cursors remain a documented client capability, while the mock returns null cursors and rejects incoming cursor values.
+- `GET /api/session/{sessionID}/message` supports `limit`, `order`, `type`, and cursor query parameters. The supervisor requests recent messages with `order=desc&limit=N` and reverses them for chronological display.
+- Assistant message `content` is a union of `text`, `reasoning`, and `tool` blocks in 2.6.7. Tool blocks carry a status-dependent state (`streaming`, `running`, `completed`, `error`) and output content blocks (`text` or `file`). The client preserves unknown content-block types and unknown session-message variants as diagnostics rather than failing the whole response; malformed required fields raise `OpenCodeProtocolError` with field locations.
 - Session IDs start with `ses`, message IDs with `msg_`, and event IDs with `evt_`.
 - Errors use encoded shapes such as `InvalidRequestError`, `SessionNotFoundError`, `ConflictError`, and `InvalidCursorError` (`_tag` plus fields).
 - SSE frames carry `id`, `event`, and JSON-encoded `V2Event` data. Lifecycle completion events are `session.execution.succeeded`, `session.execution.failed`, and `session.execution.interrupted` (plus `session.idle` after terminal outcomes).
-- Prompt submission acceptance is distinct from execution completion. The supervisor monitors events and reconciles through session/message retrieval after disconnects.
+- Prompt submission acceptance is distinct from execution completion. The supervisor monitors events and reconciles through session/message retrieval after disconnects. Successful completion reports prioritize the final assistant text and extract available files, commands/tests, warnings, and incomplete-summary notes; a retrieval/parse failure never changes a succeeded task into a failed task.
 
 The full validated contract details and payload examples are maintained in `coordination/INTERFACES.md`.
 
@@ -40,7 +44,7 @@ The full validated contract details and payload examples are maintained in `coor
 - Deterministic scenarios: `success`, `failure`, `slow`, `never_complete`.
 - Scenario control is available through `POST /_mock/scenario` only when explicitly enabled for development/testing (`OPENCODE_MOCK_ENABLE_ADMIN=true`, disabled by default). It is not part of the OpenCode API and is never used by production supervisor code.
 - State is in memory and deterministic; the mock does not implement authentication, SSE replay, persistence, or unrelated OpenCode endpoints.
-- The mock emits `user`, `assistant`, and `idle` message variants; the supervisor client's message model matches that accepted subset. Broader real-server message variants may require extension during live OpenCode validation.
+- The mock emits `user`, `assistant`, and `idle` message variants for generated scenarios and supports session listing/filtering plus message `type`/`order`/`limit`; full real-server content-block and message variants are accepted by the supervisor client models and covered with contract fixtures in tests.
 
 ## Client Behavior
 

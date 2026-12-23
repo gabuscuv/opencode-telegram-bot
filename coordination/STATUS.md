@@ -40,8 +40,8 @@
 
 ## Main-Agent Validation Evidence
 
-- `projects/opencode-mock`: `uv run pytest -q` -> 30 passed; Ruff check/format clean; wheel/sdist build succeeded with locked deps.
-- `projects/telegram-bot`: `uv run pytest -q` -> 169 passed, 11 skipped (live-mock tests gated); Ruff check/format clean; wheel/sdist build succeeded with locked deps.
+- `projects/opencode-mock`: `uv run pytest -q` -> 33 passed (added session-list coverage); Ruff check/format clean.
+- `projects/telegram-bot`: unit/fake tests and live-mock integration tests; session inspection, mixed-content parsing, rich completion reports, HTML escaping/splitting, and command coverage added.
 - Live mock: started locally on loopback with admin enabled, `/api/info` returned version `2.6.7`, then `OPENCODE_MOCK_BASE_URL=... uv run pytest tests/test_mock_integration.py -q` -> 11 passed; mock stopped cleanly.
 - Configuration checks: `--help` works without config; missing `--check-config` exits 2 with safe field errors; valid `--check-config` exits 0 with safe summary and no MCP/OpenCode/Telegram network calls.
 - Dependency gate compliance: Phase A mock and independent Telegram foundation were completed first; mock was reviewed/accepted and `INTERFACES.md` updated before Phase C implemented HTTP/SSE integration.
@@ -51,7 +51,8 @@
 - Validate against existing real OpenCode instances (`opencode-blender`, `opencode-dotnet`) and real Telegram bot operation.
 - `ProjectConfig.default_model` and `execution_timeout_seconds` are configured/validated but not yet applied by dispatch/monitoring.
 - Telegram notifications assume private chats where requester user ID equals chat ID; group chat notification routing is not implemented.
-- Supervisor message models cover the accepted mock variants (`user`, `assistant`, `idle`); additional real-server message variants may require extension.
+- Supervisor client supports the 2.6.7 message/content unions and preserves unknown shapes as warnings, but live OpenCode deployment validation remains pending.
+- Session selection numbering is in-memory per process/user/project; SQLite stores derived completion reports but no session/message history. Cursor-based history pagination and inline-keyboard callbacks are not implemented.
 - Mock has no authentication, SSE replay/heartbeat, or persistence; active executions are cancelled without terminal events on shutdown.
 - Recovery policy never redispatches unconfirmed prompts: persisted `DISPATCHING` tasks without a confirmed outcome are failed as outcome-unknown; active session-backed tasks are reconciled/monitored.
 - No bounded automatic reconciliation failure timeout for unreachable OpenCode during active monitoring; slot stays held and retries until reachable or shutdown (safe-state behavior).
