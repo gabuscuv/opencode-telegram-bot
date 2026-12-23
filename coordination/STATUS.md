@@ -2,46 +2,60 @@
 
 ## Overall Status
 
-**Phase:** Initial implementation
+**Phase:** Initial implementation complete and locally validated.
 
-**Integration:** Blocked until mock API acceptance.
+**Integration:** Mock milestone accepted; supervisor HTTP/SSE client integrated against the accepted contract. Validation against real existing OpenCode instances and a real Telegram bot token remains pending.
 
 ## Milestones
 
 | Milestone | Owner | Status |
 |---|---|---|
-| Repository inspection | Main | Pending |
-| OpenCode API subset analysis | Mock | Pending |
-| Mock API implementation | Mock | Pending |
-| Mock automated tests | Mock | Pending |
-| Telegram project foundation | Telegram | Pending |
-| Telegram models and configuration | Telegram | Pending |
-| OpenCode client integration | Telegram | Blocked |
-| Task dispatcher | Telegram | Blocked |
-| Telegram command integration | Telegram | Blocked |
-| End-to-end validation | Main | Blocked |
+| Repository inspection | Main | Complete |
+| OpenCode API subset analysis | Mock | Complete |
+| Mock API implementation | Mock | Complete — accepted by main |
+| Mock automated tests | Mock | Complete — 30 passed |
+| Telegram project foundation | Telegram | Complete |
+| Telegram models and configuration | Telegram | Complete |
+| OpenCode client integration | Telegram | Complete — verified against live mock |
+| Task dispatcher / queues / monitoring | Telegram | Complete — unit/fake + live mock tests |
+| Telegram command integration | Telegram | Complete — authorization-first service + PTB wiring |
+| SQLite persistence / recovery | Telegram | Complete for documented cases |
+| End-to-end validation | Main | Complete against local mock; real OpenCode pending |
 
 ## Agent Status
 
 ### Mock Agent
 
-- State: Not started
-- Current task: Inspect OpenCode 2.6.7 specification.
+- State: Complete, accepted by main agent.
+- Deliverables: `projects/opencode-mock/**` (FastAPI/uvicorn in-memory mock, 7-endpoint subset, deterministic scenarios, disabled-by-default scenario admin, SSE broadcast/filtering, interruption, tests, README, `.gitignore`).
+- Verification: 30 passed, Ruff clean; live startup `/api/info` and SSE checked by main agent.
 - Blockers: None.
-- Last update: Not started.
 
 ### Telegram Agent
 
-- State: Not started
-- Current task: Establish independent Python project foundation.
-- Blockers: OpenCode API integration depends on mock acceptance.
-- Last update: Not started.
+- State: Complete for initial implementation; awaiting live real-environment validation.
+- Deliverables: `projects/telegram-bot/**` (configuration, task models/lifecycle, SQLite `TaskStore`, allowlist authorization, HTTPX OpenCode client/errors/models, per-project queues and supervisor dispatch/monitor/interruption/recovery, Telegram command service + PTB wiring + entry point, tests, README).
+- Verification: 169 passed, 11 skipped independently; 11 live-mock integration tests passed when run against the running mock; Ruff/format clean; entry-point checks safe.
+- Blockers: None for local validation.
+
+## Main-Agent Validation Evidence
+
+- `projects/opencode-mock`: `uv run pytest -q` -> 30 passed; Ruff check/format clean; wheel/sdist build succeeded with locked deps.
+- `projects/telegram-bot`: `uv run pytest -q` -> 169 passed, 11 skipped (live-mock tests gated); Ruff check/format clean; wheel/sdist build succeeded with locked deps.
+- Live mock: started locally on loopback with admin enabled, `/api/info` returned version `2.6.7`, then `OPENCODE_MOCK_BASE_URL=... uv run pytest tests/test_mock_integration.py -q` -> 11 passed; mock stopped cleanly.
+- Configuration checks: `--help` works without config; missing `--check-config` exits 2 with safe field errors; valid `--check-config` exits 0 with safe summary and no MCP/OpenCode/Telegram network calls.
+- Dependency gate compliance: Phase A mock and independent Telegram foundation were completed first; mock was reviewed/accepted and `INTERFACES.md` updated before Phase C implemented HTTP/SSE integration.
+
+## Remaining Work / Known Limitations
+
+- Validate against existing real OpenCode instances (`opencode-blender`, `opencode-dotnet`) and real Telegram bot operation.
+- `ProjectConfig.default_model` and `execution_timeout_seconds` are configured/validated but not yet applied by dispatch/monitoring.
+- Telegram notifications assume private chats where requester user ID equals chat ID; group chat notification routing is not implemented.
+- Supervisor message models cover the accepted mock variants (`user`, `assistant`, `idle`); additional real-server message variants may require extension.
+- Mock has no authentication, SSE replay/heartbeat, or persistence; active executions are cancelled without terminal events on shutdown.
+- Recovery policy never redispatches unconfirmed prompts: persisted `DISPATCHING` tasks without a confirmed outcome are failed as outcome-unknown; active session-backed tasks are reconciled/monitored.
+- No bounded automatic reconciliation failure timeout for unreachable OpenCode during active monitoring; slot stays held and retries until reachable or shutdown (safe-state behavior).
 
 ## Integration Gate
 
-The mock API must pass its acceptance criteria before Telegram API integration begins.
-
-## Latest Integration Notes
-
-No integration work has been accepted yet.
-
+Mock milestone completed, tested, documented, and accepted before supervisor OpenCode integration began. OpenCode integration is no longer blocked for development/testing; production validation against existing OpenCode environments remains a separate next step.

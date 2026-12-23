@@ -70,31 +70,38 @@ The mock is a development/testing dependency, not a production component.
 ## Repository Structure
 
 ```text
-opencode/
+opencode-telegram-bot/
 ├── README.md
 ├── AGENTS.md
 ├── LICENSE
 ├── .gitignore
-├── compose.yaml
-│
-├── config/
-│   └── supervisor.example.yaml
 │
 ├── contracts/
 │   └── opencode/
 │       └── 2.6.7/
 │           └── openapi.json
 │
+├── coordination/
+│   ├── README.md
+│   ├── STATUS.md
+│   ├── DECISIONS.md
+│   ├── INTERFACES.md
+│   └── agents/
+│       ├── mock.md
+│       └── telegram.md
+│
 ├── docs/
 │   ├── architecture.md
-│   └── development.md
+│   ├── development.md
+│   └── opencode-api.md
 │
 └── projects/
     ├── telegram-bot/
     │   ├── README.md
     │   ├── pyproject.toml
+    │   ├── uv.lock
     │   ├── .env.example
-    │   ├── Dockerfile
+    │   ├── .gitignore
     │   ├── src/
     │   │   └── telegram_supervisor/
     │   └── tests/
@@ -102,7 +109,8 @@ opencode/
     └── opencode-mock/
         ├── README.md
         ├── pyproject.toml
-        ├── Dockerfile
+        ├── uv.lock
+        ├── .gitignore
         ├── src/
         │   └── opencode_mock/
         └── tests/
@@ -186,20 +194,17 @@ The mock will provide deterministic execution scenarios, allowing the supervisor
 
 ## Project Status
 
-<badge color="warning">Initial development</badge>
+<badge color="warning">Initial implementation validated locally</badge>
 
-The repository is currently being scaffolded.
+The OpenCode 2.6.7 API mock and the Telegram supervisor foundation/runtime are implemented and covered by automated tests:
 
-Planned implementation order:
+1. OpenCode API mock implemented and validated against the 2.6.7 contract (30 tests passing).
+2. OpenCode HTTP/SSE client implemented and tested against the running mock.
+3. Per-project FIFO queues, task dispatching, execution monitoring, interruption, SQLite persistence, and recovery handling implemented; supervisor tests pass (169 passed, 11 live-mock integration tests gated and passing when the mock is running).
+4. Telegram command handling (`/help`, `/projects`, `/task`, `/status`, `/cancel`), authorization, notifications, and entry point implemented.
+5. Remaining validation: real Telegram bot operation and existing OpenCode instances (`opencode-blender`, `opencode-dotnet`).
 
-1. Establish the OpenCode API mock and validate its behavior.
-2. Implement the OpenCode HTTP client in the Telegram supervisor.
-3. Implement task dispatching and per-project queues.
-4. Implement execution monitoring and interruption.
-5. Integrate Telegram command handling.
-6. Validate the complete workflow against existing OpenCode instances.
-
-Features should be implemented incrementally, with automated tests covering each stage.
+See `docs/development.md`, `docs/opencode-api.md`, and `coordination/STATUS.md` for current details and known limitations.
 
 ## License
 

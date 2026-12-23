@@ -1,0 +1,84 @@
+# Development
+
+The repository contains two independent Python 3.12+ projects managed with `uv`:
+
+- `projects/opencode-mock` — deterministic OpenCode 2.6.7 HTTP API mock.
+- `projects/telegram-bot` — Telegram interface and OpenCode supervisor.
+
+Each project has its own `pyproject.toml`, `uv.lock`, virtual environment, and tests. They can be installed, tested, and run independently.
+
+## Prerequisites
+
+- Python 3.12+
+- `uv` (https://docs.astral.sh/uv/)
+- Git
+
+No Docker socket access, real OpenCode instances, or real LLM providers are required for the automated test suites.
+
+## OpenCode API Mock
+
+```bash
+cd projects/opencode-mock
+uv sync
+uv run pytest
+uv run ruff check .
+uv run ruff format --check .
+
+# Start locally (admin scenario endpoint disabled by default)
+uv run uvicorn opencode_mock.main:app --host 127.0.0.1 --port 4096
+```
+
+Mock-only scenario control is disabled by default. For local development/testing:
+
+```bash
+OPENCODE_MOCK_ENABLE_ADMIN=true \
+OPENCODE_MOCK_SLOW_DELAY=0.3 \
+uv run uvicorn opencode_mock.main:app --host 127.0.0.1 --port 4096
+```
+
+Then set scenarios with `POST /_mock/scenario` (`success`, `failure`, `slow`, `never_complete`). Do not expose this endpoint outside development and testing. See `projects/opencode-mock/README.md` for settings and the implemented endpoint subset.
+
+## Telegram Supervisor
+
+```bash
+cd projects/telegram-bot
+uv sync
+uv run pytest
+uv run ruff check .
+uv run ruff format --check .
+
+# Validate configuration without polling Telegram or contacting OpenCode
+uv run python -m telegram_supervisor.main --check-config
+
+# Run the Telegram bot / supervisor (requires valid Telegram and project configuration)
+uv run python -m telegram_supervisor.main
+```
+
+Configuration is supplied through environment variables; `.env.example` is a template and is not loaded automatically. Required variables are `TELEGRAM_BOT_TOKEN`, `TELEGRAM_AUTHORIZED_USER_IDS`, and `OPENCODE_PROJECTS`. `SUPERVISOR_DATABASE_PATH` optionally sets the SQLite file path (default `supervisor.db`). Never commit credentials.
+
+Telegram commands: `/help`, `/projects`, `/task <project> <prompt>`, `/status <task_id>`, `/cancel <task_id>`. Every command enforces the authorized-user allowlist before taking action.
+
+## Live Mock Integration Tests
+
+The supervisor's live mock integration tests are skipped during normal independent test runs. To run them, start the mock with admin enabled and a nonzero slow delay so cross-project concurrency is observable, then point the supervisor tests at it:
+
+```bash
+# Terminal 1
+cd projects/opencode-mock
+OPENCODE_MOCK_ENABLE_ADMIN=true OPENCODE_MOCK_SLOW_DELAY=0.3 \
+  uv run uvicorn opencode_mock.main:app --host 127.0.0.1 --port 4096
+
+# Terminal 2
+cd projects/telegram-bot
+OPENCODE_MOCK_BASE_URL=http://127.0.0.1:4096 \
+  uv run pytest tests/test_mock_integration.py -q
+```
+
+The integration tests cover the HTTP/SSE client contract and supervisor end-to-end flows: success, failure, slow, non-completing/interrupted execution, per-project serialization, cross-project concurrency, messages/result retrieval, and recovery reconciliation. Stop the mock after the run.
+
+## Current Validation Scope
+
+- Both projects build and install independently; tests and Ruff checks pass without network access or real OpenCode/Telegram credentials.
+- The mock is validated against `contracts/opencode/2.6.7/openapi.json` and its own automated tests.
+- The supervisor is validated against unit/fake OpenCode clients and the accepted local mock.
+- Validation against existing real OpenCode instances and a real Telegram bot token remains pending.
