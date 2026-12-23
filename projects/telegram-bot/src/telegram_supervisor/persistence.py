@@ -57,7 +57,8 @@ class TaskStore:
                     outcome TEXT,
                     error TEXT,
                     result TEXT,
-                    completion_report TEXT
+                    completion_report TEXT,
+                    failure_stage TEXT
                 )
                 """
             )
@@ -66,6 +67,8 @@ class TaskStore:
             }
             if "completion_report" not in columns:
                 connection.execute("ALTER TABLE tasks ADD COLUMN completion_report TEXT")
+            if "failure_stage" not in columns:
+                connection.execute("ALTER TABLE tasks ADD COLUMN failure_stage TEXT")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
             connection.commit()
         except sqlite3.Error as exc:
@@ -81,8 +84,8 @@ class TaskStore:
                 INSERT INTO tasks (
                     id, project_id, requester_telegram_id, prompt, status,
                     session_id, created_at, updated_at, outcome, error, result,
-                    completion_report
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    completion_report, failure_stage
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     project_id = excluded.project_id,
                     requester_telegram_id = excluded.requester_telegram_id,
@@ -94,7 +97,8 @@ class TaskStore:
                     outcome = excluded.outcome,
                     error = excluded.error,
                     result = excluded.result,
-                    completion_report = excluded.completion_report
+                    completion_report = excluded.completion_report,
+                    failure_stage = excluded.failure_stage
                 """,
                 (
                     task.id,
@@ -109,6 +113,7 @@ class TaskStore:
                     task.error,
                     task.result,
                     task.completion_report,
+                    task.failure_stage,
                 ),
             )
             connection.commit()
@@ -132,6 +137,7 @@ class TaskStore:
                     "error": row["error"],
                     "result": row["result"],
                     "completion_report": row["completion_report"],
+                    "failure_stage": row["failure_stage"],
                 }
             )
         except (KeyError, ValueError, TypeError) as exc:

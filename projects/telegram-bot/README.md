@@ -150,7 +150,8 @@ Details:
 - **Interruption/cancellation:** `/cancel` or `cancel_task` cancels `QUEUED` tasks without dispatch and interrupts `RUNNING` tasks (`RUNNING -> INTERRUPTING`, then `INTERRUPTED` confirmed by events or reconciliation). If interruption is rejected or fails, status reverts to `RUNNING` and monitoring continues. Cancelling a task in `DISPATCHING` is rejected because the lifecycle defines no transition; interrupting terminal tasks raises a clear state error.
 - **Restart recovery:** queued tasks are re-enqueued FIFO by creation time; persisted `DISPATCHING` tasks are failed as "outcome unknown after restart" without redispatching the prompt; active `RUNNING`/`INTERRUPTING` tasks with session IDs are reconciled or reattached to monitoring. If OpenCode is unreachable, status and slot are held and reconciliation retries rather than redispatching.
 - **Shutdown:** cancels worker tasks, closes active event streams/clients, and closes the store. Persisted active tasks are not falsely marked terminal.
-- **Errors/secrets:** task errors are stored on `Task.error` with configured project passwords redacted; notification callback failures are logged and never stop the queue.
+- **Errors/secrets:** task errors carry stage context and redacted/sanitized OpenCode diagnostics (safe base URL with credentials/query secrets removed, method/path, status/response excerpt, connection category/cause, timeout, retry status) and configured passwords are redacted before persistence/logging/notifications. Invalid Telegram HTML is validated per chunk before sending; a global Telegram application error handler logs sanitized tracebacks with update/user/chat/command context and sends a safe fallback reply. Notification delivery failures are logged with context and never change the underlying task result.
+- **Logging:** task lifecycle, session discovery, and error logs use contextual key-value fields; `SUPERVISOR_LOG_LEVEL` (default `INFO`) controls timestamped output suitable for `docker compose logs`.
 
 ## Telegram Commands and Entry Point
 
@@ -168,7 +169,19 @@ Commands are parsed/authorized by `telegram_supervisor.commands.CommandService` 
 | `/session <project> <session_id\|number>` | Show session metadata and a useful summary (final response, files, commands/tests, warnings/incomplete note). |
 | `/history <project> <session_id\|number> [limit]` | Show the latest messages in chronological order with readable text, reasoning, tool/file content, and timestamps. |
 
-Every command checks the authorized Telegram user allowlist first; unauthorized or missing users receive a denial and cause no supervisor action. All replies/notifications use Telegram HTML parse mode with escaped dynamic content and are split into multiple messages when longer than the Telegram limit. Unknown projects list available projects, and invalid/missing arguments return clear usage or validation messages. `/sessions` results are numbered in memory per authorized user and project so `/session` and `/history` can accept a number; this selection is not persisted and never crosses users or projects. Terminal notifications are sent to the requesting user ID as the chat ID (private-chat assumption). A queued-task acknowledgement is sent immediately and one detailed terminal notification is sent on completion/failure/interruption/cancellation.
+Every command checks the authorized Telegram user allowlist first; unauthorized or missing users receive a denial and cause no supervisor action. All replies/notifications use Telegram HTML parse mode through the centralized `telegram_formatting` utilities: trusted formatting is built with helpers (`bold`, `code`, `link`, etc.), dynamic content is escaped, and every chunk is validated independently before sending. Long replies are split below the Telegram limit with HTML tags/entities kept intact and tags rebalanced across chunks. Failed OpenCode/session operations return a user-friendly diagnostic summary (project/target instance/endpoint/category/details/advice) without raw tracebacks, while a global Telegram error handler catches unexpected handler errors, logs a sanitized traceback with update/user/chat/command context, and sends a safe fallback message. Unknown projects list available projects, and invalid/missing arguments return clear usage or validation messages. `/sessions` results are numbered in memory per authorized user and project so `/session` and `/history` can accept a number; this selection is not persisted and never crosses users or projects. Terminal notifications are sent to the requesting user ID as the chat ID (private-chat assumption). A queued-task acknowledgement is sent immediately and one detailed terminal notification is sent on completion/failure/interruption/cancellation.
+
+### Production Docker Compose restart
+
+From the directory containing the production `docker-compose.yml`/`compose.yaml` (replace `telegram-supervisor` if your service uses another name):
+
+```bash
+docker compose config --services
+docker compose build --no-cache telegram-supervisor
+docker compose up -d --force-recreate telegram-supervisor
+docker compose ps telegram-supervisor
+docker compose logs -f --tail=200 telegram-supervisor
+```
 
 ## Configuration
 
@@ -180,6 +193,7 @@ Configuration is supplied through process environment variables. The application
 | `TELEGRAM_AUTHORIZED_USER_IDS` | Yes | Comma-separated, unique, positive Telegram user IDs allowed to control the bot. |
 | `OPENCODE_PROJECTS` | Yes | JSON array containing at least one project definition. Project IDs must be unique. |
 | `SUPERVISOR_DATABASE_PATH` | No | SQLite database file path for task metadata; defaults to `supervisor.db`. |
+| `SUPERVISOR_LOG_LEVEL` | No | Application log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`); defaults to `INFO`. |
 
 Each entry in `OPENCODE_PROJECTS` accepts:
 
@@ -214,18 +228,17 @@ projects/telegram-bot/
 │   ├── auth.py             # Allowlist authorization logic
 │   ├── commands.py         # Telegram command parser and CommandService
 │   ├── config.py           # Settings and project configuration models
+│   ├── diagnostics.py      # URL/secret redaction and user-facing diagnostics
 │   ├── main.py             # Entry point (--check-config or polling)
 │   ├── models.py           # Task model and lifecycle transitions
 │   ├── opencode_client.py  # OpenCode protocol and HTTPX client
-│   ├── opencode_errors.py  # Explicit OpenCode client exceptions
-│   ├── opencode_client.py  # OpenCode protocol and HTTPX client
-│   ├── opencode_errors.py  # Explicit OpenCode client exceptions
+│   ├── opencode_errors.py  # Rich OpenCode client exceptions
 │   ├── opencode_models.py  # Typed OpenCode response/event models
 │   ├── persistence.py      # SQLite TaskStore
 │   ├── session_history.py  # Completion analysis and readable message history
 │   ├── supervisor.py       # Queues, dispatcher, monitor, recovery, session access
-│   ├── telegram_bot.py     # Thin python-telegram-bot wiring
-│   └── telegram_formatting.py # HTML escaping and long-message splitting
+│   ├── telegram_bot.py     # Thin python-telegram-bot wiring + global error handler
+│   └── telegram_formatting.py # Central HTML escaping, validation, long splitting
 ├── tests/
 └── uv.lock
 ```

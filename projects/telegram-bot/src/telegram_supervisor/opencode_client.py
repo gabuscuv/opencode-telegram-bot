@@ -13,6 +13,10 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from telegram_supervisor.config import ProjectConfig
+from telegram_supervisor.diagnostics import (
+    redact_url,
+    sanitize_diagnostic_text,
+)
 from telegram_supervisor.opencode_errors import (
     OpenCodeConnectionError,
     OpenCodeError,
@@ -113,10 +117,21 @@ class OpenCodeClient(Protocol):
 
 def _format_validation_error(error: ValidationError) -> str:
     items: list[str] = []
-    for item in error.errors(include_input=False, include_url=False):
+    for item in error.errors(include_input=True, include_url=False):
         location = ".".join(str(part) for part in item["loc"])
-        items.append(f"{location}: {item['msg']}")
-    return "; ".join(items)
+        details = [f"{location}: {item['msg']}"]
+        error_type = item.get("type")
+        if isinstance(error_type, str) and error_type:
+            details.append(f"error_type={error_type}")
+        if error_type == "missing":
+            details.append("actual_type=missing")
+        elif "input" in item:
+            details.append(f"actual_type={type(item.get('input')).__name__}")
+        context = item.get("ctx")
+        if isinstance(context, Mapping) and context.get("expected") is not None:
+            details.append(f"expected={context['expected']}")
+        items.append("; ".join(details))
+    return " | ".join(items)
 
 
 def _parse_sse_event(
@@ -203,10 +218,14 @@ class HttpOpenCodeClient:
     ) -> None:
         self._project_id = project.id
         self._request_timeout = project.request_timeout_seconds
+        self._base_url = str(project.base_url)
+        self._safe_base_url = redact_url(self._base_url)
+        password = project.password.get_secret_value() if project.password is not None else None
+        self._secrets: tuple[str, ...] = (password,) if password else ()
         auth: httpx.BasicAuth | None = None
         if project.username is not None and project.password is not None:
             auth = httpx.BasicAuth(project.username, project.password.get_secret_value())
-        base_url = str(project.base_url).rstrip("/") + "/"
+        base_url = self._base_url.rstrip("/") + "/"
         self._client = httpx.AsyncClient(
             base_url=base_url,
             auth=auth,
@@ -239,24 +258,194 @@ class HttpOpenCodeClient:
         encoded_id = quote(session_id, safe="")
         return f"/api/session/{encoded_id}{suffix}"
 
+    def _protocol_error(
+        self,
+        message: str,
+        *,
+        method: str | None = None,
+        path: str | None = None,
+        operation: str | None = None,
+        response_excerpt: str | None = None,
+    ) -> OpenCodeProtocolError:
+        return OpenCodeProtocolError(
+            message,
+            project_id=self._project_id,
+            base_url=self._safe_base_url,
+            method=method,
+            path=path,
+            operation=operation,
+            response_excerpt=response_excerpt,
+            secrets=self._secrets,
+        )
+
+    def _response_excerpt(self, response: httpx.Response, *, limit: int = 500) -> str:
+        try:
+            text = response.text
+        except Exception:
+            try:
+                text = response.content.decode("utf-8", errors="replace")
+            except Exception:
+                text = f"<{type(response).__name__} body unavailable>"
+        return sanitize_diagnostic_text(text, secrets=self._secrets, max_length=limit)
+
     @staticmethod
-    def _decode_json_object(response: httpx.Response, *, operation: str) -> dict[str, Any]:
+    def _classify_connection_error(exc: BaseException) -> str:
+        messages: list[str] = []
+        current: BaseException | None = exc
+        while current is not None and len(messages) < 4:
+            messages.append(str(current).casefold())
+            current = current.__cause__ or current.__context__
+        text = " ".join(messages)
+        if any(token in text for token in ("certificate", "ssl", "tls")):
+            return "TLS/certificate error"
+        if any(
+            token in text
+            for token in (
+                "name or service not known",
+                "nodename nor servname",
+                "getaddrinfo",
+                "name resolution",
+                "temporary failure in name resolution",
+                "no address associated",
+                "dns",
+            )
+        ):
+            return "DNS resolution failed"
+        if "connection refused" in text:
+            return "connection refused"
+        if "connection reset" in text:
+            return "connection reset"
+        if isinstance(exc, httpx.ProxyError):
+            return "proxy connection failed"
+        if isinstance(exc, httpx.RemoteProtocolError):
+            return "remote protocol error"
+        return "connection failed"
+
+    @staticmethod
+    def _classify_timeout(exc: BaseException) -> str:
+        if isinstance(exc, httpx.ConnectTimeout):
+            return "connect timeout"
+        if isinstance(exc, httpx.ReadTimeout):
+            return "read timeout"
+        if isinstance(exc, httpx.WriteTimeout):
+            return "write timeout"
+        if isinstance(exc, httpx.PoolTimeout):
+            return "connection pool timeout"
+        return "request timeout"
+
+    def _connection_error(
+        self,
+        operation: str,
+        *,
+        method: str,
+        path: str,
+        exc: httpx.HTTPError,
+    ) -> OpenCodeConnectionError:
+        category = self._classify_connection_error(exc)
+        cause_message = sanitize_diagnostic_text(
+            str(exc) or repr(exc),
+            secrets=self._secrets,
+            max_length=500,
+        )
+        return OpenCodeConnectionError(
+            operation,
+            project_id=self._project_id,
+            base_url=self._safe_base_url,
+            method=method,
+            path=path,
+            category=category,
+            cause_type=type(exc).__name__,
+            cause_message=cause_message,
+            retried=False,
+            secrets=self._secrets,
+        )
+
+    def _timeout_error(
+        self,
+        operation: str,
+        *,
+        method: str,
+        path: str,
+        exc: httpx.TimeoutException,
+    ) -> OpenCodeTimeoutError:
+        category = self._classify_timeout(exc)
+        cause_message = sanitize_diagnostic_text(
+            str(exc) or repr(exc),
+            secrets=self._secrets,
+            max_length=500,
+        )
+        return OpenCodeTimeoutError(
+            operation,
+            project_id=self._project_id,
+            base_url=self._safe_base_url,
+            method=method,
+            path=path,
+            category=category,
+            timeout_seconds=self._request_timeout,
+            cause_type=type(exc).__name__,
+            cause_message=cause_message,
+            retried=False,
+            secrets=self._secrets,
+        )
+
+    def _decode_json_object(
+        self,
+        response: httpx.Response,
+        *,
+        operation: str,
+        method: str,
+        path: str,
+    ) -> dict[str, Any]:
+        excerpt = self._response_excerpt(response)
         try:
             payload = response.json()
         except ValueError as exc:
-            raise OpenCodeProtocolError(f"Malformed JSON response for {operation}") from exc
+            raise self._protocol_error(
+                f"Malformed JSON response for {operation}",
+                method=method,
+                path=path,
+                operation=operation,
+                response_excerpt=excerpt,
+            ) from exc
         if not isinstance(payload, dict):
-            raise OpenCodeProtocolError(f"Expected a JSON object response for {operation}")
+            raise self._protocol_error(
+                f"Expected a JSON object response for {operation}; "
+                f"actual_type={type(payload).__name__}",
+                method=method,
+                path=path,
+                operation=operation,
+                response_excerpt=excerpt,
+            )
         return payload
 
-    @staticmethod
-    def _require_data(payload: Mapping[str, Any], *, operation: str) -> Any:
+    def _require_data(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        operation: str,
+        method: str,
+        path: str,
+        response_excerpt: str | None = None,
+    ) -> Any:
         if "data" not in payload:
-            raise OpenCodeProtocolError(f"Missing data field in OpenCode response for {operation}")
+            keys = ", ".join(sorted(str(key) for key in payload)[:8]) or "(none)"
+            raise self._protocol_error(
+                f"Missing 'data' field in OpenCode response for {operation} (actual keys: {keys})",
+                method=method,
+                path=path,
+                operation=operation,
+                response_excerpt=response_excerpt,
+            )
         return payload["data"]
 
-    @staticmethod
-    def _raise_http_error(response: httpx.Response, *, method: str, path: str) -> Never:
+    def _raise_http_error(
+        self,
+        response: httpx.Response,
+        *,
+        method: str,
+        path: str,
+    ) -> Never:
+        response_excerpt = self._response_excerpt(response)
         body: dict[str, Any] | None = None
         tag: str | None = None
         message: str | None = None
@@ -281,6 +470,11 @@ class HttpOpenCodeClient:
             tag=tag,
             message=message,
             body=body,
+            project_id=self._project_id,
+            base_url=self._safe_base_url,
+            response_excerpt=response_excerpt,
+            retried=False,
+            secrets=self._secrets,
         )
 
     async def _request_json(
@@ -292,6 +486,12 @@ class HttpOpenCodeClient:
         params: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
     ) -> dict[str, Any]:
         operation = f"{method} {path}"
+        logger.debug(
+            "opencode.request project=%s method=%s path=%s",
+            self._project_id,
+            method,
+            path,
+        )
         try:
             response = await self._client.request(
                 method,
@@ -300,25 +500,72 @@ class HttpOpenCodeClient:
                 params=params,
             )
         except httpx.TimeoutException as exc:
-            raise OpenCodeTimeoutError(operation) from exc
+            raise self._timeout_error(
+                operation,
+                method=method,
+                path=path,
+                exc=exc,
+            ) from exc
         except httpx.HTTPError as exc:
-            raise OpenCodeConnectionError(operation) from exc
+            raise self._connection_error(
+                operation,
+                method=method,
+                path=path,
+                exc=exc,
+            ) from exc
 
+        logger.debug(
+            "opencode.response project=%s method=%s path=%s status=%s",
+            self._project_id,
+            method,
+            path,
+            response.status_code,
+        )
         if response.status_code >= 400:
             self._raise_http_error(response, method=method, path=path)
-        return self._decode_json_object(response, operation=operation)
+        return self._decode_json_object(
+            response,
+            operation=operation,
+            method=method,
+            path=path,
+        )
 
-    @staticmethod
-    def _parse_model(model_type: type[ModelT], payload: Any, *, context: str) -> ModelT:
+    def _parse_model(
+        self,
+        model_type: type[ModelT],
+        payload: Any,
+        *,
+        context: str,
+        method: str,
+        path: str,
+        response_excerpt: str | None = None,
+    ) -> ModelT:
         try:
             return model_type.model_validate(payload)
         except ValidationError as exc:
             detail = _format_validation_error(exc)
-            raise OpenCodeProtocolError(f"Malformed {context}: {detail}") from exc
+            raise self._protocol_error(
+                f"Malformed {context}: {detail}",
+                method=method,
+                path=path,
+                response_excerpt=response_excerpt,
+            ) from exc
 
     async def get_server_info(self) -> ServerInfo:
-        payload = await self._request_json("GET", "/api/info")
-        return self._parse_model(ServerInfo, payload, context="server info response")
+        path = "/api/info"
+        payload = await self._request_json("GET", path)
+        return self._parse_model(
+            ServerInfo,
+            payload,
+            context="server info response",
+            method="GET",
+            path=path,
+            response_excerpt=sanitize_diagnostic_text(
+                str(payload),
+                secrets=self._secrets,
+                max_length=500,
+            ),
+        )
 
     async def list_sessions(
         self,
@@ -352,28 +599,74 @@ class HttpOpenCodeClient:
             params.append(("subpath", subpath))
         if cursor is not None:
             params.append(("cursor", cursor))
-        payload = await self._request_json("GET", "/api/session", params=params or None)
-        return self._parse_model(SessionList, payload, context="session list response")
+        path = "/api/session"
+        payload = await self._request_json("GET", path, params=params or None)
+        return self._parse_model(
+            SessionList,
+            payload,
+            context="session list response",
+            method="GET",
+            path=path,
+            response_excerpt=sanitize_diagnostic_text(
+                str(payload),
+                secrets=self._secrets,
+                max_length=500,
+            ),
+        )
 
     async def create_session(self, *, title: str | None = None) -> SessionInfo:
         body: dict[str, Any] = {}
         if title is not None:
             body["title"] = title
-        payload = await self._request_json("POST", "/api/session", json_body=body)
-        data = self._require_data(payload, operation="create session")
-        return self._parse_model(SessionInfo, data, context="create session response")
+        path = "/api/session"
+        payload = await self._request_json("POST", path, json_body=body)
+        data = self._require_data(payload, operation="create session", method="POST", path=path)
+        return self._parse_model(
+            SessionInfo,
+            data,
+            context="create session response",
+            method="POST",
+            path=path,
+            response_excerpt=sanitize_diagnostic_text(
+                str(payload),
+                secrets=self._secrets,
+                max_length=500,
+            ),
+        )
 
     async def get_session(self, session_id: str) -> SessionInfo:
         path = self._session_path(session_id)
         payload = await self._request_json("GET", path)
-        data = self._require_data(payload, operation="get session")
-        return self._parse_model(SessionInfo, data, context="get session response")
+        data = self._require_data(payload, operation="get session", method="GET", path=path)
+        return self._parse_model(
+            SessionInfo,
+            data,
+            context="get session response",
+            method="GET",
+            path=path,
+            response_excerpt=sanitize_diagnostic_text(
+                str(payload),
+                secrets=self._secrets,
+                max_length=500,
+            ),
+        )
 
     async def send_prompt(self, session_id: str, prompt: str) -> InboxUser:
         path = self._session_path(session_id, "/prompt")
         payload = await self._request_json("POST", path, json_body={"text": prompt})
-        data = self._require_data(payload, operation="send prompt")
-        return self._parse_model(InboxUser, data, context="prompt acceptance response")
+        data = self._require_data(payload, operation="send prompt", method="POST", path=path)
+        return self._parse_model(
+            InboxUser,
+            data,
+            context="prompt acceptance response",
+            method="POST",
+            path=path,
+            response_excerpt=sanitize_diagnostic_text(
+                str(payload),
+                secrets=self._secrets,
+                max_length=500,
+            ),
+        )
 
     async def get_messages(
         self,
@@ -399,6 +692,13 @@ class HttpOpenCodeClient:
             SessionMessages,
             payload,
             context="session messages response",
+            method="GET",
+            path=path,
+            response_excerpt=sanitize_diagnostic_text(
+                str(payload),
+                secrets=self._secrets,
+                max_length=500,
+            ),
         )
         unsupported_content = sorted(
             {
@@ -409,7 +709,9 @@ class HttpOpenCodeClient:
         )
         if unsupported_content:
             logger.warning(
-                "Session %s contains unsupported assistant content block type(s): %s",
+                "Unsupported assistant content block type(s) detected "
+                "project=%s session=%s types=%s",
+                self._project_id,
                 session_id,
                 ", ".join(unsupported_content),
             )
@@ -423,8 +725,17 @@ class HttpOpenCodeClient:
         payload = await self._request_json("POST", path, params=params)
         interrupted = payload.get("interrupted")
         if not isinstance(interrupted, bool):
-            raise OpenCodeProtocolError(
-                "Malformed interrupt response: missing boolean interrupted field"
+            raise self._protocol_error(
+                "Malformed interrupt response: missing boolean 'interrupted' field "
+                f"(actual_type={type(interrupted).__name__})",
+                method="POST",
+                path=path,
+                operation=f"POST {path}",
+                response_excerpt=sanitize_diagnostic_text(
+                    str(payload),
+                    secrets=self._secrets,
+                    max_length=500,
+                ),
             )
         return interrupted
 
@@ -458,10 +769,35 @@ class HttpOpenCodeClient:
                     self._raise_http_error(response, method="GET", path="/api/event")
                 content_type = response.headers.get("content-type", "")
                 if content_type.split(";", 1)[0].strip().lower() != "text/event-stream":
-                    raise OpenCodeProtocolError("Unexpected content type for GET /api/event")
-                async for event in _iter_sse_events(response.aiter_lines()):
-                    yield event
+                    raise self._protocol_error(
+                        "Unexpected content type for GET /api/event "
+                        f"(actual_type={content_type or 'missing'})",
+                        method="GET",
+                        path="/api/event",
+                        operation=operation,
+                        response_excerpt=content_type,
+                    )
+                try:
+                    async for event in _iter_sse_events(response.aiter_lines()):
+                        yield event
+                except OpenCodeProtocolError as exc:
+                    raise self._protocol_error(
+                        str(exc),
+                        method="GET",
+                        path="/api/event",
+                        operation=operation,
+                    ) from exc
         except httpx.TimeoutException as exc:
-            raise OpenCodeTimeoutError(operation) from exc
+            raise self._timeout_error(
+                operation,
+                method="GET",
+                path="/api/event",
+                exc=exc,
+            ) from exc
         except httpx.HTTPError as exc:
-            raise OpenCodeConnectionError(operation) from exc
+            raise self._connection_error(
+                operation,
+                method="GET",
+                path="/api/event",
+                exc=exc,
+            ) from exc

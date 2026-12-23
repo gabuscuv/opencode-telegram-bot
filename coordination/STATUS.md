@@ -4,7 +4,7 @@
 
 **Phase:** Initial implementation complete and locally validated.
 
-**Integration:** Mock milestone accepted; supervisor HTTP/SSE client integrated against the accepted contract. Validation against real existing OpenCode instances and a real Telegram bot token remains pending.
+**Integration:** Mock milestone accepted; supervisor HTTP/SSE client integrated against the accepted contract. Deployment hardening added Telegram HTML validation/escaping, rich OpenCode/session/task diagnostics, global Telegram error handling, and contextual logging. Validation against real existing OpenCode instances and a real Telegram bot token remains pending.
 
 ## Milestones
 
@@ -40,8 +40,8 @@
 
 ## Main-Agent Validation Evidence
 
-- `projects/opencode-mock`: `uv run pytest -q` -> 33 passed (added session-list coverage); Ruff check/format clean.
-- `projects/telegram-bot`: unit/fake tests and live-mock integration tests; session inspection, mixed-content parsing, rich completion reports, HTML escaping/splitting, and command coverage added.
+- `projects/opencode-mock`: `uv run pytest -q` -> 33 passed (session-list coverage); Ruff check/format clean.
+- `projects/telegram-bot`: unit/fake tests, live-mock integration tests, and deployment-hardening regressions (HTML escaping/validation/splitting, rich communication/session/task diagnostics, global Telegram error handler, failure stages, logging redaction) added; Ruff check/format clean.
 - Live mock: started locally on loopback with admin enabled, `/api/info` returned version `2.6.7`, then `OPENCODE_MOCK_BASE_URL=... uv run pytest tests/test_mock_integration.py -q` -> 11 passed; mock stopped cleanly.
 - Configuration checks: `--help` works without config; missing `--check-config` exits 2 with safe field errors; valid `--check-config` exits 0 with safe summary and no MCP/OpenCode/Telegram network calls.
 - Dependency gate compliance: Phase A mock and independent Telegram foundation were completed first; mock was reviewed/accepted and `INTERFACES.md` updated before Phase C implemented HTTP/SSE integration.

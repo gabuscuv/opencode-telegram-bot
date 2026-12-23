@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+import traceback
 from typing import Any
 
 from telegram import Update
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -23,9 +25,13 @@ from telegram_supervisor.commands import (
     parse_command,
 )
 from telegram_supervisor.config import Settings
+from telegram_supervisor.diagnostics import (
+    format_exception_summary,
+    sanitize_diagnostic_text,
+)
 from telegram_supervisor.models import Task
 from telegram_supervisor.supervisor import Supervisor
-from telegram_supervisor.telegram_formatting import split_telegram_messages
+from telegram_supervisor.telegram_formatting import render_telegram_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -36,9 +42,163 @@ async def _reply_in_chunks(
     message: Any,
     text: str,
 ) -> None:
-    for chunk in split_telegram_messages(text):
+    for chunk in render_telegram_chunks(text):
         if chunk:
             await message.reply_text(chunk, parse_mode=TELEGRAM_PARSE_MODE)
+
+
+def _update_context_for_logs(update: object) -> str:
+    update_id = getattr(update, "update_id", None)
+    user = getattr(update, "effective_user", None)
+    user_id = getattr(user, "id", None)
+    chat = getattr(update, "effective_chat", None)
+    chat_id = getattr(chat, "id", None)
+    message = getattr(update, "effective_message", None)
+    text = getattr(message, "text", None)
+    command_name = "none"
+    if isinstance(text, str) and text.startswith("/"):
+        try:
+            command_name = parse_command(text).name
+        except CommandParseError:
+            command_name = "invalid"
+    return (
+        f"update_id={update_id if update_id is not None else 'unknown'} "
+        f"user_id={user_id if user_id is not None else 'unknown'} "
+        f"chat_id={chat_id if chat_id is not None else 'unknown'} "
+        f"command={command_name}"
+    )
+
+
+def _friendly_error_reply(exc: BaseException | None) -> str:
+    if isinstance(exc, BadRequest) and "parse entities" in str(exc).casefold():
+        return (
+            "⚠️ The Supervisor could not render that response for Telegram because "
+            "its formatting was invalid. The error has been logged. Please try again "
+            "or use /help."
+        )
+    if isinstance(exc, TelegramError):
+        return (
+            "⚠️ Telegram could not deliver that response. The error has been logged. "
+            "Please try again or use /help."
+        )
+    return (
+        "⚠️ The Supervisor encountered an unexpected error while processing your "
+        "request. The error has been logged. Please try again or use /help."
+    )
+
+
+async def _send_friendly_error(
+    update: object,
+    context: Any,
+    exc: BaseException | None,
+    *,
+    secrets: tuple[str, ...],
+) -> None:
+    chat = getattr(update, "effective_chat", None)
+    chat_id = getattr(chat, "id", None)
+    if chat_id is None:
+        user = getattr(update, "effective_user", None)
+        chat_id = getattr(user, "id", None)
+    if chat_id is None:
+        chat_id = getattr(context, "chat_id", None)
+    if chat_id is None:
+        return
+    reply_text = _friendly_error_reply(exc)
+    try:
+        if chat is not None and hasattr(chat, "send_message"):
+            await chat.send_message(reply_text)
+        else:
+            await context.bot.send_message(chat_id=chat_id, text=reply_text)
+    except Exception as send_exc:
+        logger.warning(
+            "telegram.error_reply.failed chat_id=%s error=%s",
+            chat_id,
+            sanitize_diagnostic_text(
+                format_exception_summary(send_exc, secrets=secrets),
+                secrets=secrets,
+                max_length=800,
+            ),
+        )
+
+
+async def handle_application_error(
+    update: object,
+    context: Any,
+    *,
+    secrets: tuple[str, ...] = (),
+) -> None:
+    """Application-level Telegram error handler: log safely and keep polling."""
+
+    exc = getattr(context, "error", None)
+    context_text = _update_context_for_logs(update)
+    safe_error = (
+        sanitize_diagnostic_text(
+            format_exception_summary(exc, secrets=secrets),
+            secrets=secrets,
+            max_length=1000,
+        )
+        if isinstance(exc, BaseException)
+        else "no exception attached"
+    )
+
+    if isinstance(exc, TelegramError):
+        logger.error("telegram.handler.telegram_error %s error=%s", context_text, safe_error)
+    elif isinstance(exc, BaseException):
+        if exc.__traceback__ is not None:
+            formatted = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        else:
+            formatted = (
+                "Traceback (most recent call last):\n"
+                "  <no traceback attached to context.error>\n"
+                + "".join(traceback.format_exception_only(type(exc), exc))
+            )
+        safe_traceback = sanitize_diagnostic_text(
+            formatted,
+            secrets=secrets,
+            max_length=4000,
+        )
+        logger.error(
+            "telegram.handler.unexpected %s error=%s\n%s",
+            context_text,
+            safe_error,
+            safe_traceback,
+        )
+    else:
+        logger.error("telegram.handler.error %s %s", context_text, safe_error)
+
+    await _send_friendly_error(update, context, exc, secrets=secrets)
+
+
+async def send_task_notification(
+    application_instance: Any,
+    task: Task,
+    *,
+    secrets: tuple[str, ...] = (),
+) -> None:
+    """Send one terminal task notification without changing task state."""
+
+    try:
+        chunks = render_telegram_chunks(format_task_notification(task))
+        for chunk in chunks:
+            if chunk:
+                await application_instance.bot.send_message(
+                    chat_id=task.requester_telegram_id,
+                    text=chunk,
+                    parse_mode=TELEGRAM_PARSE_MODE,
+                )
+    except Exception as exc:
+        logger.error(
+            "telegram.notification.failed project=%s task=%s session=%s chat_id=%s error=%s",
+            task.project_id,
+            task.id,
+            task.session_id or "none",
+            task.requester_telegram_id,
+            sanitize_diagnostic_text(
+                format_exception_summary(exc, secrets=secrets),
+                secrets=secrets,
+                max_length=1000,
+            ),
+        )
 
 
 def build_application(settings: Settings, supervisor: Supervisor) -> Application:
@@ -50,24 +210,17 @@ def build_application(settings: Settings, supervisor: Supervisor) -> Application
 
     authorization = TelegramAuthorization.from_settings(settings)
     command_service = CommandService(supervisor, authorization)
+    bot_token = settings.telegram_bot_token.get_secret_value()
 
     async def post_init(application_instance: Any) -> None:
         async def notify_task_change(task: Task) -> None:
             if not task.is_terminal:
                 return
-            try:
-                for chunk in split_telegram_messages(format_task_notification(task)):
-                    if chunk:
-                        await application_instance.bot.send_message(
-                            chat_id=task.requester_telegram_id,
-                            text=chunk,
-                            parse_mode=TELEGRAM_PARSE_MODE,
-                        )
-            except Exception:
-                logger.exception(
-                    "Failed to send Telegram notification for task %s",
-                    task.id,
-                )
+            await send_task_notification(
+                application_instance,
+                task,
+                secrets=(bot_token,),
+            )
 
         supervisor.set_task_change_callback(notify_task_change)
         await supervisor.start()
@@ -111,9 +264,15 @@ def build_application(settings: Settings, supervisor: Supervisor) -> Application
         )
         await _reply_in_chunks(message, reply)
 
+    async def handle_error(
+        update: object,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        await handle_application_error(update, context, secrets=(bot_token,))
+
     application = (
         Application.builder()
-        .token(settings.telegram_bot_token.get_secret_value())
+        .token(bot_token)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()
@@ -125,6 +284,7 @@ def build_application(settings: Settings, supervisor: Supervisor) -> Application
         MessageHandler(filters.COMMAND, handle_unknown_command),
         group=1,
     )
+    application.add_error_handler(handle_error)
 
     return application
 

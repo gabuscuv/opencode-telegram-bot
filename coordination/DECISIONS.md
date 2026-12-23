@@ -89,3 +89,20 @@
   - Session inspection is read-only and does not create or modify Supervisor task records.
   - Inline-keyboard session callbacks and cursor-based history navigation are not implemented; numbered commands plus configurable limits provide the supported interaction.
   - Live validation against existing OpenCode instances and Telegram remains required.
+
+## DEC-010 — Central Telegram HTML rendering and rich diagnostics
+
+- **Status:** Accepted
+- **Date:** 2026-12-23
+- **Context:** `/sessions blender` failed in deployment because literal usage text containing `<project>` bypassed HTML escaping, and Telegram rejected the malformed HTML. OpenCode/session/task errors also lacked enough context for container-log diagnosis, and unexpected Telegram handler errors were not handled globally.
+- **Decision:**
+  - Centralize Telegram rendering in `telegram_formatting.py`: escape all dynamic content, expose trusted formatting helpers (`bold`, `code`, `link`, etc.), validate every chunk against the supported Bot API HTML subset, and keep tags/entities atomic when splitting.
+  - Fix static usage/footer markup to escape literal angle brackets and use centralized helpers across command renderers and notifications.
+  - Add `diagnostics.py` for URL/query/secret redaction and user-facing error composition. OpenCode errors carry project, redacted instance URL, method/path, status/response excerpt, connection category/cause, timeout, retry status, and validation field/types without leaking credentials.
+  - Record `Task.failure_stage` (with SQLite migration) and format stage-aware failure notifications with lifecycle facts, sanitized details, advice, and diagnostic reference; message-retrieval/notification-delivery failures never flip a succeeded OpenCode task to failed.
+  - Register a global Telegram error handler that logs sanitized tracebacks with update/user/chat/command context and sends a safe fallback reply; validate notification failures and log them with task/project/session/chat context.
+  - Add timestamped contextual logging configured by `SUPERVISOR_LOG_LEVEL` (default `INFO`).
+- **Consequences:**
+  - Every generated Telegram chunk is independently valid HTML; malformed output is caught and handled without stopping polling.
+  - Diagnostics are more verbose in logs and user replies but avoid raw tracebacks, conversation dumps, tokens, passwords, and redacted URL query values.
+  - Existing SQLite task metadata gains one nullable `failure_stage` column with backward-compatible initialization migration.

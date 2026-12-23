@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import logging
+import os
 import sys
 from collections.abc import Sequence
 
@@ -40,6 +42,17 @@ def format_validation_error(error: ValidationError) -> str:
     return "\n".join(lines)
 
 
+def configure_logging(level_name: str | None = None) -> None:
+    """Configure standard timestamped application logs for container output."""
+
+    raw_level = (level_name or os.environ.get("SUPERVISOR_LOG_LEVEL", "INFO")).upper()
+    level = getattr(logging, raw_level, logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -57,6 +70,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.check_config:
         return 0
 
+    configure_logging()
     store = TaskStore(settings.supervisor_database_path)
     supervisor = Supervisor(
         projects=settings.opencode_projects,

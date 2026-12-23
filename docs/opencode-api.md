@@ -48,6 +48,8 @@ The full validated contract details and payload examples are maintained in `coor
 
 ## Client Behavior
 
-`HttpOpenCodeClient` supports configurable base URLs, optional HTTP Basic Auth when both username and password are configured, request timeouts, explicit connection/HTTP/protocol errors, SSE parsing/filtering, clean stream closure, and no automatic prompt retry. Credentials are never included in logs, exception messages, or Telegram output.
+`HttpOpenCodeClient` supports configurable base URLs, optional HTTP Basic Auth when both username and password are configured, request timeouts, explicit connection/HTTP/protocol errors with rich secret-safe diagnostics (project, redacted instance URL, method/endpoint, category/cause, timeout, retry status, response excerpt), SSE parsing/filtering, clean stream closure, and no automatic prompt retry. Credentials and sensitive query parameters are never included in logs, exception messages, or Telegram output.
+
+The Telegram layer validates every rendered HTML chunk against the supported Bot API HTML subset before sending. Unexpected handler exceptions are caught by the application error handler, logged with a sanitized traceback and update/user/chat/command context, and answered with a safe fallback message so polling continues.
 
 See `projects/telegram-bot/README.md` and `projects/opencode-mock/README.md` for project-specific commands and settings.

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Self
 
 from telegram_supervisor.config import ProjectConfig, Settings
+from telegram_supervisor.diagnostics import format_exception_summary
 from telegram_supervisor.models import Task, TaskStatus
 from telegram_supervisor.opencode_client import HttpOpenCodeClient, OpenCodeClient
 from telegram_supervisor.opencode_models import (
@@ -174,9 +175,19 @@ class Supervisor:
                 raise
             except Exception as exc:
                 error = self._safe_error_text(exc)
+                logger.warning(
+                    "project.probe.failed project=%s operation=get_server_info error=%s",
+                    project_id,
+                    error,
+                )
             else:
                 reachable = True
                 version = info.version
+                logger.debug(
+                    "project.probe.ok project=%s version=%s",
+                    project_id,
+                    version,
+                )
 
             project_tasks = [task for task in self._tasks.values() if task.project_id == project_id]
             active = next(
@@ -226,6 +237,13 @@ class Supervisor:
         self._ensure_started()
         self._ensure_known_project(project_id)
         client = self._clients[project_id]
+        logger.info(
+            "session.list project=%s limit=%s order=%s search=%s",
+            project_id,
+            limit,
+            order,
+            "set" if search else "none",
+        )
         return await client.list_sessions(limit=limit, order=order, search=search)
 
     async def get_session(self, project_id: str, session_id: str) -> SessionInfo:
@@ -233,6 +251,7 @@ class Supervisor:
 
         self._ensure_started()
         self._ensure_known_project(project_id)
+        logger.info("session.get project=%s session=%s", project_id, session_id)
         return await self._clients[project_id].get_session(session_id)
 
     async def get_messages(
@@ -249,6 +268,14 @@ class Supervisor:
 
         self._ensure_started()
         self._ensure_known_project(project_id)
+        logger.info(
+            "session.history project=%s session=%s limit=%s order=%s type=%s",
+            project_id,
+            session_id,
+            limit,
+            order,
+            message_type or "all",
+        )
         return await self._clients[project_id].get_messages(
             session_id,
             limit=limit,
@@ -308,8 +335,13 @@ class Supervisor:
                 text = text.replace(secret, "***")
         return text
 
+    def redact_text(self, text: str) -> str:
+        """Redact configured project secrets from diagnostic text."""
+
+        return self._redact(text)
+
     def _safe_error_text(self, exc: BaseException) -> str:
-        return self._redact(f"{type(exc).__name__}: {exc}")
+        return self._redact(format_exception_summary(exc, secrets=self._secrets))
 
     async def _notify(self, task: Task) -> None:
         callback = self._on_task_change
@@ -320,7 +352,13 @@ class Supervisor:
             if inspect.isawaitable(result):
                 await result
         except Exception:
-            logger.exception("Task change callback failed for task %s", task.id)
+            logger.exception(
+                "task.callback.failed project=%s task=%s session=%s status=%s",
+                task.project_id,
+                task.id,
+                task.session_id,
+                task.status.value,
+            )
 
     def _mark_terminal_event(self, task: Task) -> None:
         if task.is_terminal:
@@ -390,12 +428,18 @@ class Supervisor:
             )
             self._workers[project_id] = worker
         self._started = True
+        logger.info(
+            "supervisor.started projects=%s recovered_tasks=%s",
+            ",".join(self._project_order),
+            len(self._tasks),
+        )
 
     async def shutdown(self) -> None:
         """Cancel workers, close clients/store, and leave persisted active tasks intact."""
 
         if self._closed:
             return
+        logger.info("supervisor.shutdown.begin projects=%s", ",".join(self._project_order))
         self._shutdown = True
         workers = list(self._workers.values())
         self._workers.clear()
@@ -411,8 +455,9 @@ class Supervisor:
         try:
             self._store.close()
         except TaskStoreError as exc:
-            logger.warning("Failed to close task store: %s", exc)
+            logger.warning("supervisor.store.close_failed error=%s", self._safe_error_text(exc))
         self._closed = True
+        logger.info("supervisor.shutdown.complete")
 
     async def submit_task(
         self,
@@ -447,6 +492,14 @@ class Supervisor:
         self._terminal_events[task.id] = asyncio.Event()
         self._queues[project_id].append(task.id)
         self._wakeups[project_id].set()
+        logger.info(
+            "task.submitted project=%s task=%s requester=%s prompt_chars=%s status=%s",
+            task.project_id,
+            task.id,
+            task.requester_telegram_id,
+            len(task.prompt),
+            task.status.value,
+        )
         await self._notify(task)
         return task.model_copy(deep=True)
 
@@ -467,6 +520,12 @@ class Supervisor:
                 task,
                 TaskStatus.CANCELLED,
                 outcome="cancelled",
+            )
+            logger.info(
+                "task.cancelled project=%s task=%s session=%s",
+                task.project_id,
+                task.id,
+                task.session_id,
             )
             return task.model_copy(deep=True)
         if task.status is TaskStatus.RUNNING:
@@ -531,6 +590,12 @@ class Supervisor:
             raise InterruptRequestError(
                 task_id, "OpenCode reported no active execution to interrupt"
             )
+        logger.info(
+            "task.interrupt_requested project=%s task=%s session=%s",
+            task.project_id,
+            task.id,
+            task.session_id,
+        )
         return task.model_copy(deep=True)
 
     async def _finalize_unknown_project(self, task: Task) -> None:
@@ -547,6 +612,7 @@ class Supervisor:
                 TaskStatus.FAILED,
                 outcome="failed",
                 error=error,
+                failure_stage="configuration",
             )
             return
         await self._persist_notify(task)
@@ -567,6 +633,7 @@ class Supervisor:
                     "Multiple active tasks were persisted for this project; "
                     "refusing unsafe dispatch"
                 ),
+                failure_stage="recovery",
             )
             return
         self._recovered_active[task.project_id] = task.id
@@ -582,7 +649,8 @@ class Supervisor:
                 task,
                 TaskStatus.FAILED,
                 outcome="failed",
-                error=("Outcome unknown after restart: task has no recorded OpenCode session"),
+                error="Outcome unknown after restart: task has no recorded OpenCode session",
+                failure_stage="recovery",
             )
             return "terminal"
 
@@ -592,8 +660,10 @@ class Supervisor:
             raise
         except Exception as exc:
             logger.warning(
-                "Recovery communication error for task %s: %s",
+                "task.recovery.get_session_failed project=%s task=%s session=%s error=%s",
+                task.project_id,
                 task.id,
+                task.session_id,
                 self._safe_error_text(exc),
             )
             return "retry"
@@ -611,6 +681,7 @@ class Supervisor:
                     "Outcome unknown after restart: session did not reach a "
                     "confirmed terminal outcome after dispatch"
                 ),
+                failure_stage="recovery",
             )
             return "terminal"
 
@@ -621,8 +692,10 @@ class Supervisor:
                 raise
             except Exception as exc:
                 logger.warning(
-                    "Recovery interrupt error for task %s: %s",
+                    "task.recovery.interrupt_failed project=%s task=%s session=%s error=%s",
+                    task.project_id,
                     task.id,
+                    task.session_id,
                     self._safe_error_text(exc),
                 )
                 return "retry"
@@ -634,8 +707,10 @@ class Supervisor:
                 raise
             except Exception as exc:
                 logger.warning(
-                    "Recovery reconciliation error for task %s: %s",
+                    "task.recovery.reconcile_failed project=%s task=%s session=%s error=%s",
+                    task.project_id,
                     task.id,
+                    task.session_id,
                     self._safe_error_text(exc),
                 )
                 return "retry"
@@ -679,9 +754,12 @@ class Supervisor:
                         raise
                     except Exception as exc:
                         logger.error(
-                            "Unexpected supervisor error while recovering task %s: %s",
+                            "supervisor.worker.unexpected project=%s task=%s session=%s error=%s",
+                            project_id,
                             task.id,
+                            task.session_id,
                             self._safe_error_text(exc),
+                            exc_info=exc,
                         )
                         await self._handle_unexpected_task_error(task, exc)
                 continue
@@ -701,9 +779,12 @@ class Supervisor:
                 raise
             except Exception as exc:
                 logger.error(
-                    "Unexpected supervisor error for task %s: %s",
+                    "supervisor.dispatch.unexpected project=%s task=%s session=%s error=%s",
+                    project_id,
                     task.id,
+                    task.session_id,
                     self._safe_error_text(exc),
+                    exc_info=exc,
                 )
                 await self._handle_unexpected_task_error(task, exc)
 
@@ -721,17 +802,27 @@ class Supervisor:
                 TaskStatus.FAILED,
                 outcome="failed",
                 error=error,
+                failure_stage="unexpected",
             )
         except Exception as finalize_exc:
             logger.error(
-                "Failed to finalize task %s after unexpected error: %s",
+                "task.finalize.failed project=%s task=%s session=%s error=%s",
+                task.project_id,
                 task.id,
+                task.session_id,
                 self._safe_error_text(finalize_exc),
+                exc_info=finalize_exc,
             )
 
     async def _dispatch_task(self, project_id: str, task: Task) -> None:
         project = self._projects[project_id]
         client = self._clients[project_id]
+        logger.info(
+            "task.dispatch.begin project=%s task=%s session=%s",
+            project_id,
+            task.id,
+            task.session_id,
+        )
         await self._transition_and_persist(task, TaskStatus.DISPATCHING)
 
         try:
@@ -742,21 +833,33 @@ class Supervisor:
             await self._fail_task(
                 task,
                 f"Session creation failed: {self._safe_error_text(exc)}",
+                failure_stage="session_creation",
             )
             return
 
         try:
             task.attach_session(session.id)
         except ValueError as exc:
-            await self._fail_task(task, f"Session creation failed: {exc}")
+            await self._fail_task(
+                task,
+                f"Session creation failed: {self._safe_error_text(exc)}",
+                failure_stage="session_creation",
+            )
             return
         self._store.upsert(task)
+        logger.info(
+            "task.session_created project=%s task=%s session=%s",
+            project_id,
+            task.id,
+            session.id,
+        )
 
         stream, pending, stream_error = await self._connect_stream(project, client, task)
         if stream is None:
             await self._fail_task(
                 task,
                 f"Event subscription failed: {stream_error or 'unknown error'}",
+                failure_stage="event_subscription",
             )
             return
 
@@ -770,9 +873,16 @@ class Supervisor:
             await self._fail_task(
                 task,
                 f"Prompt submission failed: {self._safe_error_text(exc)}",
+                failure_stage="prompt_submission",
             )
             return
 
+        logger.info(
+            "task.prompt_accepted project=%s task=%s session=%s",
+            project_id,
+            task.id,
+            session.id,
+        )
         await self._monitor_until_terminal(
             project,
             client,
@@ -820,8 +930,11 @@ class Supervisor:
                     stream, ready, stream_error = await self._connect_stream(project, client, task)
                     if stream is None:
                         logger.warning(
-                            "Event stream reconnect failed for task %s: %s",
+                            "task.event_stream.reconnect_failed project=%s task=%s "
+                            "session=%s error=%s",
+                            project.id,
                             task.id,
+                            task.session_id,
                             stream_error,
                         )
                         if await self._resolve_reconciliation(project, client, task):
@@ -843,8 +956,10 @@ class Supervisor:
                     raise
                 except Exception as exc:
                     logger.warning(
-                        "Event stream error for task %s: %s",
+                        "task.event_stream.error project=%s task=%s session=%s error=%s",
+                        project.id,
                         task.id,
+                        task.session_id,
                         self._safe_error_text(exc),
                     )
                     await self._close_stream(stream)
@@ -894,7 +1009,10 @@ class Supervisor:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("Failed to close event stream: %s", self._safe_error_text(exc))
+            logger.warning(
+                "task.event_stream.close_failed error=%s",
+                self._safe_error_text(exc),
+            )
 
     async def _close_client(self, client: OpenCodeClient) -> None:
         aclose = getattr(client, "aclose", None)
@@ -907,7 +1025,10 @@ class Supervisor:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("Failed to close OpenCode client: %s", type(exc).__name__)
+            logger.warning(
+                "opencode.client.close_failed error=%s",
+                self._safe_error_text(exc),
+            )
 
     async def _try_reconcile(
         self,
@@ -927,8 +1048,10 @@ class Supervisor:
             raise
         except Exception as exc:
             logger.warning(
-                "Reconciliation failed for task %s: %s",
+                "task.reconcile.get_session_failed project=%s task=%s session=%s error=%s",
+                project.id,
                 task.id,
+                task.session_id,
                 self._safe_error_text(exc),
             )
             return "error"
@@ -942,8 +1065,10 @@ class Supervisor:
             raise
         except Exception as exc:
             logger.warning(
-                "Message reconciliation failed for task %s: %s",
+                "task.reconcile.get_messages_failed project=%s task=%s session=%s error=%s",
+                project.id,
                 task.id,
+                task.session_id,
                 self._safe_error_text(exc),
             )
             return "error"
@@ -1024,11 +1149,17 @@ class Supervisor:
             raise
         except Exception as exc:
             logger.warning(
-                "Could not retrieve messages for task %s: %s",
+                "Could not retrieve messages for task %s (project=%s session=%s): %s",
                 task.id,
+                task.project_id,
+                task.session_id,
                 self._safe_error_text(exc),
             )
-            return None, "Summary incomplete: session messages could not be retrieved."
+            return (
+                None,
+                "Summary incomplete: session messages could not be retrieved or parsed "
+                "from OpenCode.",
+            )
         summary = analyze_messages(messages)
         report = format_completion_details(summary, include_fallback=True)
         return summary.final_response, report
@@ -1071,6 +1202,7 @@ class Supervisor:
                 TaskStatus.FAILED,
                 outcome="failed",
                 error=error_text or "Execution failed",
+                failure_stage="execution",
             )
             return
         if outcome == "interrupted":
@@ -1085,6 +1217,7 @@ class Supervisor:
             TaskStatus.FAILED,
             outcome="failed",
             error=f"Unknown execution outcome: {outcome}",
+            failure_stage="execution",
         )
 
     async def _fetch_failure_error(
@@ -1100,8 +1233,10 @@ class Supervisor:
             raise
         except Exception as exc:
             logger.warning(
-                "Could not retrieve failure details for task %s: %s",
+                "task.failure_details.retrieve_failed project=%s task=%s session=%s error=%s",
+                task.project_id,
                 task.id,
+                task.session_id,
                 self._safe_error_text(exc),
             )
             return None
@@ -1112,12 +1247,19 @@ class Supervisor:
             {"type": idle.error.type, "message": idle.error.message}
         )
 
-    async def _fail_task(self, task: Task, error: str) -> None:
+    async def _fail_task(
+        self,
+        task: Task,
+        error: str,
+        *,
+        failure_stage: str | None = None,
+    ) -> None:
         await self._finalize_task(
             task,
             TaskStatus.FAILED,
             outcome="failed",
             error=error,
+            failure_stage=failure_stage,
         )
 
     async def _finalize_task(
@@ -1129,6 +1271,7 @@ class Supervisor:
         result: str | None = None,
         error: str | None = None,
         completion_report: str | None = None,
+        failure_stage: str | None = None,
     ) -> None:
         if task.is_terminal:
             return
@@ -1154,6 +1297,7 @@ class Supervisor:
                         TaskStatus.FAILED,
                         outcome=outcome,
                         error=safe_error or "Execution failed",
+                        failure_stage=failure_stage or "execution",
                     )
             elif target_status is TaskStatus.INTERRUPTED:
                 if task.status is TaskStatus.RUNNING:
@@ -1172,8 +1316,10 @@ class Supervisor:
                 return
         except Exception as exc:
             logger.warning(
-                "Unable to apply terminal transition for task %s from %s: %s",
+                "task.transition.failed project=%s task=%s session=%s from=%s error=%s",
+                task.project_id,
                 task.id,
+                task.session_id,
                 task.status.value,
                 self._safe_error_text(exc),
             )
@@ -1181,5 +1327,24 @@ class Supervisor:
         if not task.is_terminal:
             return
         self._store.upsert(task)
+        if task.status is TaskStatus.FAILED:
+            logger.error(
+                "task.finished project=%s task=%s session=%s status=%s stage=%s error=%s",
+                task.project_id,
+                task.id,
+                task.session_id,
+                task.status.value,
+                task.failure_stage or "unknown",
+                self._redact(task.error) if task.error else "none",
+            )
+        else:
+            logger.info(
+                "task.finished project=%s task=%s session=%s status=%s outcome=%s",
+                task.project_id,
+                task.id,
+                task.session_id,
+                task.status.value,
+                task.outcome or "none",
+            )
         await self._notify(task)
         self._mark_terminal_event(task)

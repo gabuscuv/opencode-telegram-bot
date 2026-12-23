@@ -8,6 +8,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from telegram_supervisor.auth import TelegramAuthorization
+from telegram_supervisor.diagnostics import (
+    format_error_for_user,
+    format_failure_advice,
+    sanitize_diagnostic_text,
+)
 from telegram_supervisor.models import Task, TaskStatus
 from telegram_supervisor.opencode_errors import (
     OpenCodeConnectionError,
@@ -35,7 +40,7 @@ from telegram_supervisor.supervisor import (
     TaskStateError,
     UnknownProjectError,
 )
-from telegram_supervisor.telegram_formatting import escape_html
+from telegram_supervisor.telegram_formatting import bold, escape_html
 
 logger = logging.getLogger(__name__)
 
@@ -57,19 +62,22 @@ START_TEXT = (
     "instances. Each project runs at most one task at a time; additional tasks "
     "wait in that project's FIFO queue. The supervisor only runs work you request.\n\n"
     "<b>Quick guide</b>\n"
-    "• List projects and availability: /projects\n"
-    "• Check queue/task details: /status [task_id]\n"
-    "• Submit a task: /task &lt;project&gt; &lt;prompt&gt;\n"
+    f"• List projects and availability: {escape_html('/projects')}\n"
+    f"• Check queue/task details: {escape_html('/status [task_id]')}\n"
+    f"• Submit a task: {escape_html('/task <project> <prompt>')}\n"
     "  Example: /task blender Fix the scene export script\n"
-    "• Cancel a queued task or interrupt a running task: /cancel &lt;task_id&gt;\n\n"
+    f"• Cancel a queued task or interrupt a running task: "
+    f"{escape_html('/cancel <task_id>')}\n\n"
     "<b>Browse OpenCode sessions</b>\n"
     "Sessions include work started from the TUI or other OpenCode clients, not "
     "only tasks submitted through Telegram.\n"
-    "• List recent sessions: /sessions &lt;project&gt; [limit]\n"
+    f"• List recent sessions: {escape_html('/sessions <project> [limit]')}\n"
     "  Example: /sessions blender 10\n"
-    "• View session metadata and summary: /session &lt;project&gt; &lt;session_id|number&gt;\n"
+    f"• View session metadata and summary: "
+    f"{escape_html('/session <project> <session_id|number>')}\n"
     "  Example: /session blender 1\n"
-    "• Inspect recent message history: /history &lt;project&gt; &lt;session_id|number&gt; [limit]\n"
+    f"• Inspect recent message history: "
+    f"{escape_html('/history <project> <session_id|number> [limit]')}\n"
     "  Example: /history blender 1 10\n\n"
     "Use /help for the full command reference. Telegram notifications report "
     "completion summaries, files, commands/tests, and warnings when available."
@@ -82,18 +90,20 @@ HELP_TEXT = (
     "/help - Show this command reference\n"
     "/projects - List configured projects, OpenCode availability, and queues\n\n"
     "<b>Task management</b>\n"
-    "/task &lt;project&gt; &lt;prompt&gt; - Queue a task for a project\n"
+    f"{escape_html('/task <project> <prompt>')} - Queue a task for a project\n"
     "  Example: /task blender Add a camera orbit helper\n"
-    "/status [task_id] - Show one task or your recent tasks\n"
+    f"{escape_html('/status [task_id]')} - Show one task or your recent tasks\n"
     "  Example: /status abc123\n"
-    "/cancel &lt;task_id&gt; - Cancel a queued task or interrupt a running task\n"
+    f"{escape_html('/cancel <task_id>')} - Cancel a queued task or interrupt a running task\n"
     "  Example: /cancel abc123\n\n"
     "<b>Session inspection</b>\n"
-    "/sessions &lt;project&gt; [limit] - List recent OpenCode sessions\n"
+    f"{escape_html('/sessions <project> [limit]')} - List recent OpenCode sessions\n"
     "  Example: /sessions blender 10\n"
-    "/session &lt;project&gt; &lt;session_id|number&gt; - Show session metadata and summary\n"
+    f"{escape_html('/session <project> <session_id|number>')} - "
+    "Show session metadata and summary\n"
     "  Example: /session blender ses_abc123  or  /session blender 1\n"
-    "/history &lt;project&gt; &lt;session_id|number&gt; [limit] - Show recent messages\n"
+    f"{escape_html('/history <project> <session_id|number> [limit]')} - "
+    "Show recent messages\n"
     "  Example: /history blender ses_abc123 10  or  /history blender 1 10\n\n"
     "Session numbers come from the latest /sessions result for your account and "
     "project. Use a full session ID if you have not listed sessions recently."
@@ -142,36 +152,100 @@ def _format_datetime(value: datetime | None) -> str | None:
     return value.astimezone(UTC).strftime("%d/%m/%Y %H:%M UTC")
 
 
-def _safe_error_reason(exc: BaseException) -> str:
-    if isinstance(exc, OpenCodeTimeoutError):
-        return "request timed out"
-    if isinstance(exc, OpenCodeConnectionError):
-        return "connection failed"
-    if isinstance(exc, OpenCodeHTTPError):
-        if exc.status_code == 401:
-            return "authentication failed"
-        if exc.status_code == 403:
-            return "access denied"
-        return f"HTTP {exc.status_code} error"
-    if isinstance(exc, OpenCodeProtocolError):
-        return "unexpected response format"
-    if isinstance(exc, OpenCodeError):
-        return "OpenCode request failed"
-    return "request failed"
+_FAILURE_STAGE_LABELS = {
+    "session_creation": "Session creation",
+    "event_subscription": "Event subscription",
+    "prompt_submission": "Prompt submission",
+    "execution": "Execution",
+    "recovery": "Recovery",
+    "configuration": "Project configuration",
+    "unexpected": "Supervisor internals",
+}
+
+
+def _infer_failure_stage(task: Task) -> str:
+    if task.failure_stage:
+        return task.failure_stage
+    error = (task.error or "").casefold()
+    if error.startswith("session creation failed"):
+        return "session_creation"
+    if error.startswith("event subscription failed"):
+        return "event_subscription"
+    if error.startswith("prompt submission failed"):
+        return "prompt_submission"
+    if error.startswith("outcome unknown after restart") or error.startswith(
+        "multiple active tasks"
+    ):
+        return "recovery"
+    if "no longer configured" in error:
+        return "configuration"
+    if error.startswith("unexpected supervisor error"):
+        return "unexpected"
+    return "execution"
+
+
+def _failure_stage_label(task: Task) -> str:
+    stage = _infer_failure_stage(task)
+    return _FAILURE_STAGE_LABELS.get(stage, "Execution")
+
+
+def _failure_stage_description(stage: str, task: Task) -> str:
+    if stage == "session_creation":
+        return (
+            "The Supervisor could not create an OpenCode session. "
+            "The task did not progress to execution."
+        )
+    if stage == "event_subscription":
+        return (
+            "The Supervisor could not subscribe to OpenCode execution events. "
+            "The prompt was not submitted and the task did not progress to execution."
+        )
+    if stage == "prompt_submission":
+        return (
+            "The OpenCode session was created, but prompt submission was not confirmed. "
+            "Execution was not confirmed or monitored to completion."
+        )
+    if stage == "execution":
+        return "OpenCode reported an execution failure."
+    if stage == "recovery":
+        return (
+            "The task outcome could not be safely confirmed during Supervisor recovery "
+            "after a restart."
+        )
+    if stage == "configuration":
+        return "The project configuration is not valid for this persisted task."
+    if stage == "unexpected":
+        return "The Supervisor encountered an internal error while managing this task."
+    return "The task failed."
 
 
 def _safe_project_status_reason(error: str | None) -> str:
     if not error:
         return "request failed"
+    lowered = error.casefold()
     name = error.split(":", 1)[0]
-    if "Timeout" in name:
+    if "connection refused" in lowered:
+        return "connection refused"
+    if "dns resolution failed" in lowered or "getaddrinfo" in lowered:
+        return "DNS resolution failed"
+    if "tls" in lowered or "certificate" in lowered:
+        return "TLS/certificate error"
+    if "timed out" in lowered or "timeout" in name.casefold():
         return "request timed out"
+    if "http 401" in lowered or "authentication" in lowered:
+        return "HTTP 401 authentication failed"
+    if "http 403" in lowered:
+        return "HTTP 403 access denied"
+    if "http 404" in lowered:
+        return "HTTP 404 not found"
+    if "http 5" in lowered:
+        return "HTTP server error"
+    if "Protocol" in name or "malformed" in lowered:
+        return "unexpected response format"
     if "Connection" in name:
         return "connection failed"
-    if "HTTP" in name and "Protocol" not in name:
+    if "HTTP" in name:
         return "HTTP error"
-    if "Protocol" in name:
-        return "unexpected response format"
     return "request failed"
 
 
@@ -188,6 +262,10 @@ def format_task_status(task: Task) -> str:
     lines.append(f"Prompt: {escape_html(task.prompt)}")
     if task.session_id is not None:
         lines.append(f"Session: {escape_html(task.session_id)}")
+    else:
+        lines.append("Session: not recorded")
+    if task.failure_stage is not None or task.status is TaskStatus.FAILED:
+        lines.append(f"Stage: {escape_html(_failure_stage_label(task))}")
     lines.append(f"Submitted: {_format_datetime(task.created_at)}")
     if task.is_terminal:
         lines.append(f"Completed: {_format_datetime(task.updated_at)}")
@@ -205,19 +283,31 @@ def format_task_status(task: Task) -> str:
 def format_task_notification(task: Task) -> str:
     """Format a detailed terminal task notification for Telegram."""
 
-    heading = (
-        f"Task {escape_html(task.id)} ({escape_html(task.project_id)}) "
-        f"finished: {escape_html(task.status.value)}"
-    )
-    lines = [f"<b>{heading}</b>"]
+    lines: list[str] = []
+    if task.status is TaskStatus.SUCCEEDED:
+        lines.append(bold(f"✅ Task succeeded: {task.id} ({task.project_id})"))
+    elif task.status is TaskStatus.FAILED:
+        lines.append(bold("❌ Task failed"))
+    elif task.status is TaskStatus.INTERRUPTED:
+        lines.append(bold(f"⏹ Task interrupted: {task.id} ({task.project_id})"))
+    elif task.status is TaskStatus.CANCELLED:
+        lines.append(bold(f"🚫 Task cancelled: {task.id} ({task.project_id})"))
+    else:
+        lines.append(bold(f"Task {task.id} ({task.project_id}) finished: {task.status.value}"))
+
     lines.append(f"Project: {escape_html(task.project_id)}")
+    lines.append(f"Task: {escape_html(task.id)}")
     lines.append(f"Task description: {escape_html(task.prompt)}")
     if task.session_id:
         lines.append(f"OpenCode session: {escape_html(task.session_id)}")
+    else:
+        lines.append("OpenCode session: not recorded")
+    lines.append(f"Status: {escape_html(task.status.value)}")
     lines.append(f"Submitted: {_format_datetime(task.created_at)}")
     lines.append(f"Completed: {_format_datetime(task.updated_at)}")
 
     if task.status is TaskStatus.SUCCEEDED:
+        lines.append(f"Outcome: {escape_html(task.outcome or 'succeeded')}")
         if task.result:
             lines.append(f"Summary:\n{escape_html(task.result)}")
         else:
@@ -227,13 +317,33 @@ def format_task_notification(task: Task) -> str:
             )
         if task.completion_report:
             lines.append(escape_html(task.completion_report))
-    else:
+        lines.append(f"Diagnostic reference: {escape_html(task.id)}")
+        return "\n".join(lines)
+
+    if task.status is TaskStatus.FAILED:
+        stage = _infer_failure_stage(task)
+        lines.append(f"Outcome: {escape_html(task.outcome or 'failed')}")
+        lines.append(f"Stage: {_failure_stage_label(task)}")
+        lines.append("")
+        lines.append(_failure_stage_description(stage, task))
         if task.error:
-            lines.append(f"Error: {escape_html(task.error)}")
-        if task.result:
-            lines.append(f"Result:\n{escape_html(task.result)}")
-        if task.completion_report:
-            lines.append(escape_html(task.completion_report))
+            lines.append("")
+            lines.append(f"Details:\n{escape_html(task.error)}")
+        advice = format_failure_advice(task.error or "", project_id=task.project_id)
+        if advice:
+            lines.append("")
+            lines.append(escape_html(advice))
+        lines.append("")
+        lines.append(f"Diagnostic reference: {escape_html(task.id)}")
+        return "\n".join(lines)
+
+    if task.error:
+        lines.append(f"Error:\n{escape_html(task.error)}")
+    if task.result:
+        lines.append(f"Result:\n{escape_html(task.result)}")
+    if task.completion_report:
+        lines.append(escape_html(task.completion_report))
+    lines.append(f"Diagnostic reference: {escape_html(task.id)}")
     return "\n".join(lines)
 
 
@@ -290,9 +400,28 @@ class CommandService:
             f"Available projects: {escape_html(available)}."
         )
 
-    @staticmethod
-    def _opencode_error_message(prefix: str, exc: BaseException) -> str:
-        return f"{prefix}: {_safe_error_reason(exc)}."
+    def _session_error_reply(
+        self,
+        title: str,
+        exc: BaseException,
+        *,
+        project_id: str,
+        session_id: str | None = None,
+        operation: str | None = None,
+        diagnostic_ref: str | None = None,
+    ) -> str:
+        detail = format_error_for_user(
+            title,
+            exc,
+            project_id=project_id,
+            session_id=session_id,
+            operation=operation,
+            diagnostic_ref=diagnostic_ref,
+        )
+        redactor = getattr(self._supervisor, "redact_text", None)
+        if callable(redactor):
+            detail = redactor(detail)
+        return escape_html(detail)
 
     async def _handle_projects(self) -> str:
         status_getter = getattr(self._supervisor, "project_statuses", None)
@@ -300,8 +429,7 @@ class CommandService:
             projects = self._supervisor.list_projects()
             if not projects:
                 return "No projects configured."
-            return "Configured projects: " + ", ".join(projects)
-
+            return "Configured projects: " + escape_html(", ".join(projects))
         try:
             statuses: list[ProjectStatus] = await status_getter()
         except SupervisorStateError as exc:
@@ -309,10 +437,10 @@ class CommandService:
         if not statuses:
             return "No projects configured."
 
-        lines = ["<b>Configured projects</b>"]
+        lines = [bold("Configured projects")]
         for status in statuses:
             lines.append("")
-            lines.append(f"<b>{escape_html(status.project_id)}</b>")
+            lines.append(bold(status.project_id))
             if status.reachable:
                 version = f" (version {escape_html(status.version)})" if status.version else ""
                 lines.append(f"OpenCode: reachable{version}")
@@ -331,11 +459,13 @@ class CommandService:
 
     async def _handle_task(self, user_id: int, command: ParsedCommand) -> str:
         if not command.raw_args:
-            return "Usage: /task <project> <prompt> (example: /task blender Fix the scene export)"
+            return escape_html(
+                "Usage: /task <project> <prompt> (example: /task blender Fix the scene export)"
+            )
         parts = command.raw_args.split(maxsplit=1)
         project_id = parts[0]
         if len(parts) < 2 or not parts[1].strip():
-            return "Usage: /task <project> <prompt> (prompt must not be empty)"
+            return escape_html("Usage: /task <project> <prompt> (prompt must not be empty)")
         prompt = parts[1]
         try:
             task = await self._supervisor.submit_task(project_id, user_id, prompt)
@@ -368,16 +498,15 @@ class CommandService:
         if not command.args:
             tasks = self._list_user_tasks(user_id)
             if tasks is None:
-                return "Usage: /status <task_id>"
+                return escape_html("Usage: /status <task_id>")
             if not tasks:
                 return "No tasks found for your account."
             recent = sorted(tasks, key=lambda task: (task.created_at, task.id), reverse=True)[:10]
-            lines = ["<b>Your recent tasks</b>"]
+            lines = [bold("Your recent tasks")]
             for index, task in enumerate(recent, start=1):
                 lines.append("")
                 lines.append(
-                    f"<b>{index}. {escape_html(task.id)}</b> — "
-                    f"{escape_html(task.project_id)} — "
+                    bold(f"{index}. {task.id}") + f" — {escape_html(task.project_id)} — "
                     f"{escape_html(task.status.value)}"
                 )
                 lines.append(
@@ -385,11 +514,11 @@ class CommandService:
                 )
                 lines.append(f"   Updated: {_format_datetime(task.updated_at)}")
             lines.append("")
-            lines.append("Use /status <task_id> for full details.")
+            lines.append(escape_html("Use /status <task_id> for full details."))
             return "\n".join(lines)
 
         if len(command.args) != 1:
-            return "Usage: /status [task_id]"
+            return escape_html("Usage: /status [task_id]")
         task_id = command.args[0]
         task = self._supervisor.get_task(task_id)
         if task is None or task.requester_telegram_id != user_id:
@@ -398,7 +527,7 @@ class CommandService:
 
     async def _handle_cancel(self, user_id: int, command: ParsedCommand) -> str:
         if len(command.args) != 1:
-            return "Usage: /cancel <task_id>"
+            return escape_html("Usage: /cancel <task_id>")
         task_id = command.args[0]
         existing = self._supervisor.get_task(task_id)
         if existing is not None and existing.requester_telegram_id != user_id:
@@ -455,7 +584,7 @@ class CommandService:
     def _format_session_origin(self, session: SessionInfo) -> str:
         task = self._session_task(session.id)
         if task is not None:
-            return f"Supervisor task {escape_html(task.id)} ({escape_html(task.status.value)})"
+            return f"Supervisor task {task.id} ({task.status.value})"
         if session.title and session.title.startswith("Supervisor task "):
             return "Supervisor-managed session (task record unavailable)"
         return "External/OpenCode session (not created by Supervisor)"
@@ -464,24 +593,26 @@ class CommandService:
         sessions = session_list.data
         if not sessions:
             return f"No sessions found for {escape_html(project_id)}."
-        lines = [f"<b>Recent sessions for {escape_html(project_id)}:</b>"]
+        lines = [bold(f"Recent sessions for {project_id}:")]
         for index, session in enumerate(sessions, start=1):
             title = session.title or "Untitled session"
             updated = format_timestamp(session.time.updated) or format_timestamp(
                 session.time.created
             )
             lines.append("")
-            lines.append(f"<b>{index}. {escape_html(title)}</b>")
+            lines.append(bold(f"{index}. {title}"))
             if updated:
                 lines.append(f"   Updated: {escape_html(updated)}")
             lines.append(f"   Session: {escape_html(session.id)}")
-            lines.append(f"   Origin: {self._format_session_origin(session)}")
+            lines.append(f"   Origin: {escape_html(self._format_session_origin(session))}")
             if session.outcome is not None:
                 lines.append(f"   Outcome: {escape_html(session.outcome)}")
         lines.append("")
         lines.append(
-            "Use /session <project> <number or session_id> or "
-            "/history <project> <number or session_id> [limit]."
+            escape_html(
+                "Use /session <project> <number or session_id> or "
+                "/history <project> <number or session_id> [limit]."
+            )
         )
         return "\n".join(lines)
 
@@ -509,20 +640,45 @@ class CommandService:
             )
         return reference, None
 
-    def _log_session_error(self, operation: str, project_id: str, exc: BaseException) -> None:
+    @staticmethod
+    def _exception_stage(exc: BaseException) -> str:
+        if isinstance(exc, OpenCodeProtocolError):
+            return "response parsing/validation"
+        if isinstance(exc, OpenCodeHTTPError):
+            return "OpenCode HTTP retrieval"
+        if isinstance(exc, (OpenCodeConnectionError, OpenCodeTimeoutError)):
+            return "OpenCode communication"
+        return "processing"
+
+    def _log_session_error(
+        self,
+        operation: str,
+        project_id: str,
+        exc: BaseException,
+        *,
+        session_id: str | None = None,
+    ) -> None:
         if isinstance(exc, UnknownProjectError):
             return
+        detail = sanitize_diagnostic_text(
+            f"{type(exc).__name__}: {exc}",
+            max_length=1000,
+        )
+        redactor = getattr(self._supervisor, "redact_text", None)
+        if callable(redactor):
+            detail = redactor(detail)
         logger.warning(
-            "%s failed for project %s: %s: %s",
+            "session.operation_failed operation=%s project=%s session=%s stage=%s error=%s",
             operation,
             project_id,
-            type(exc).__name__,
-            exc,
+            session_id or "none",
+            self._exception_stage(exc),
+            detail,
         )
 
     async def _handle_sessions(self, user_id: int, command: ParsedCommand) -> str:
         if len(command.args) not in (1, 2):
-            return "Usage: /sessions <project> [limit] (example: /sessions blender 10)"
+            return escape_html("Usage: /sessions <project> [limit] (example: /sessions blender 10)")
         project_id = command.args[0]
         limit, limit_error = self._parse_limit(
             command.args[1] if len(command.args) == 2 else None,
@@ -530,7 +686,7 @@ class CommandService:
             maximum=MAX_SESSION_LIMIT,
         )
         if limit_error is not None:
-            return limit_error
+            return escape_html(limit_error)
         assert limit is not None
         try:
             session_list = await self._supervisor.list_sessions(
@@ -544,9 +700,12 @@ class CommandService:
             return f"Supervisor unavailable: {escape_html(str(exc))}"
         except OpenCodeError as exc:
             self._log_session_error("Listing sessions", project_id, exc)
-            return self._opencode_error_message(
-                f"Could not list sessions for '{escape_html(project_id)}'",
+            return self._session_error_reply(
+                f"Could not list sessions for project '{project_id}'",
                 exc,
+                project_id=project_id,
+                operation="Session listing",
+                diagnostic_ref=f"sessions:{project_id}",
             )
         except SupervisorError as exc:
             return f"Could not list sessions: {escape_html(str(exc))}"
@@ -557,7 +716,7 @@ class CommandService:
 
     async def _handle_session(self, user_id: int, command: ParsedCommand) -> str:
         if len(command.args) != 2:
-            return (
+            return escape_html(
                 "Usage: /session <project> <session_id|number> "
                 "(example: /session blender ses_abc123)"
             )
@@ -575,22 +734,44 @@ class CommandService:
             return f"Supervisor unavailable: {escape_html(str(exc))}"
         except OpenCodeHTTPError as exc:
             if exc.status_code == 404:
-                return (
-                    f"Session not found: {escape_html(session_id)} "
-                    f"in project {escape_html(project_id)}."
+                return self._session_error_reply(
+                    f"Session not found: {session_id} in project {project_id}",
+                    exc,
+                    project_id=project_id,
+                    session_id=session_id,
+                    operation="Session metadata retrieval",
+                    diagnostic_ref=f"session:{project_id}:{session_id}",
                 )
             if exc.status_code == 400:
-                return f"Invalid session ID: {escape_html(session_id)}."
-            self._log_session_error("Retrieving session", project_id, exc)
-            return self._opencode_error_message(
-                f"Could not retrieve session '{escape_html(session_id)}'",
+                return escape_html(f"Invalid session ID: {session_id} (project {project_id}).")
+            self._log_session_error(
+                "Retrieving session",
+                project_id,
                 exc,
+                session_id=session_id,
+            )
+            return self._session_error_reply(
+                f"Could not retrieve session '{session_id}'",
+                exc,
+                project_id=project_id,
+                session_id=session_id,
+                operation="Session metadata retrieval",
+                diagnostic_ref=f"session:{project_id}:{session_id}",
             )
         except OpenCodeError as exc:
-            self._log_session_error("Retrieving session", project_id, exc)
-            return self._opencode_error_message(
-                f"Could not retrieve session '{escape_html(session_id)}'",
+            self._log_session_error(
+                "Retrieving session",
+                project_id,
                 exc,
+                session_id=session_id,
+            )
+            return self._session_error_reply(
+                f"Could not retrieve session '{session_id}'",
+                exc,
+                project_id=project_id,
+                session_id=session_id,
+                operation="Session metadata retrieval",
+                diagnostic_ref=f"session:{project_id}:{session_id}",
             )
         except SupervisorError as exc:
             return f"Could not retrieve session: {escape_html(str(exc))}"
@@ -603,21 +784,51 @@ class CommandService:
                 limit=20,
                 order="desc",
             )
-            chronological = messages_envelope.model_copy(
-                update={"data": list(reversed(messages_envelope.data))}
-            )
-            summary_text = format_session_summary(chronological)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._log_session_error("Retrieving session summary", project_id, exc)
-            summary_text = "Summary unavailable: session messages could not be retrieved."
+            self._log_session_error(
+                "Retrieving session summary",
+                project_id,
+                exc,
+                session_id=session_id,
+            )
+            error_detail = format_error_for_user(
+                "Summary unavailable: could not retrieve session messages",
+                exc,
+                project_id=project_id,
+                session_id=session_id,
+                operation="Session summary retrieval",
+                diagnostic_ref=f"summary:{project_id}:{session_id}",
+            )
+            summary_text = error_detail
+        else:
+            try:
+                chronological = messages_envelope.model_copy(
+                    update={"data": list(reversed(messages_envelope.data))}
+                )
+                summary_text = format_session_summary(chronological)
+            except Exception as exc:
+                self._log_session_error(
+                    "Formatting session summary",
+                    project_id,
+                    exc,
+                    session_id=session_id,
+                )
+                summary_text = format_error_for_user(
+                    "Summary unavailable: could not format session history",
+                    exc,
+                    project_id=project_id,
+                    session_id=session_id,
+                    operation="Session summary formatting",
+                    diagnostic_ref=f"summary:{project_id}:{session_id}",
+                )
 
         lines = [
-            f"<b>Session: {escape_html(session.id)}</b>",
+            bold(f"Session: {session.id}"),
             f"Project: {escape_html(project_id)}",
             f"Title: {escape_html(session.title or 'Untitled session')}",
-            f"Origin: {self._format_session_origin(session)}",
+            f"Origin: {escape_html(self._format_session_origin(session))}",
             f"Outcome: {escape_html(session.outcome or 'not recorded')}",
             f"Created: {escape_html(format_timestamp(session.time.created) or 'unknown')}",
             f"Updated: {escape_html(format_timestamp(session.time.updated) or 'unknown')}",
@@ -632,7 +843,7 @@ class CommandService:
         if session.parent_id:
             lines.append(f"Parent session: {escape_html(session.parent_id)}")
         lines.append("")
-        lines.append("<b>Summary</b>")
+        lines.append(bold("Summary"))
         lines.append(escape_html(summary_text))
         lines.append("")
         lines.append(
@@ -643,7 +854,7 @@ class CommandService:
 
     async def _handle_history(self, user_id: int, command: ParsedCommand) -> str:
         if len(command.args) not in (2, 3):
-            return (
+            return escape_html(
                 "Usage: /history <project> <session_id|number> [limit] "
                 "(example: /history blender ses_abc123 10)"
             )
@@ -659,7 +870,7 @@ class CommandService:
             maximum=MAX_HISTORY_LIMIT,
         )
         if limit_error is not None:
-            return limit_error
+            return escape_html(limit_error)
         assert limit is not None
 
         try:
@@ -675,22 +886,46 @@ class CommandService:
             return f"Supervisor unavailable: {escape_html(str(exc))}"
         except OpenCodeHTTPError as exc:
             if exc.status_code == 404:
-                return (
-                    f"Session not found: {escape_html(session_id)} "
-                    f"in project {escape_html(project_id)}."
+                return self._session_error_reply(
+                    f"Session not found: {session_id} in project {project_id}",
+                    exc,
+                    project_id=project_id,
+                    session_id=session_id,
+                    operation="Session history retrieval",
+                    diagnostic_ref=f"history:{project_id}:{session_id}",
                 )
             if exc.status_code == 400:
-                return f"Invalid session ID or history query: {escape_html(session_id)}."
-            self._log_session_error("Retrieving history", project_id, exc)
-            return self._opencode_error_message(
-                f"Could not retrieve history for session '{escape_html(session_id)}'",
+                return escape_html(
+                    f"Invalid session ID or history query: {session_id} (project {project_id})."
+                )
+            self._log_session_error(
+                "Retrieving history",
+                project_id,
                 exc,
+                session_id=session_id,
+            )
+            return self._session_error_reply(
+                f"Could not retrieve history for session '{session_id}'",
+                exc,
+                project_id=project_id,
+                session_id=session_id,
+                operation="Session history retrieval",
+                diagnostic_ref=f"history:{project_id}:{session_id}",
             )
         except OpenCodeError as exc:
-            self._log_session_error("Retrieving history", project_id, exc)
-            return self._opencode_error_message(
-                f"Could not retrieve history for session '{escape_html(session_id)}'",
+            self._log_session_error(
+                "Retrieving history",
+                project_id,
                 exc,
+                session_id=session_id,
+            )
+            return self._session_error_reply(
+                f"Could not retrieve history for session '{session_id}'",
+                exc,
+                project_id=project_id,
+                session_id=session_id,
+                operation="Session history retrieval",
+                diagnostic_ref=f"history:{project_id}:{session_id}",
             )
         except SupervisorError as exc:
             return f"Could not retrieve history: {escape_html(str(exc))}"
@@ -701,8 +936,25 @@ class CommandService:
                 f"No messages found for session {escape_html(session_id)} "
                 f"in project {escape_html(project_id)}."
             )
+        try:
+            rendered = [escape_html(format_session_message(message)) for message in messages]
+        except Exception as exc:
+            self._log_session_error(
+                "Formatting history",
+                project_id,
+                exc,
+                session_id=session_id,
+            )
+            return self._session_error_reply(
+                f"Could not format history for session '{session_id}'",
+                exc,
+                project_id=project_id,
+                session_id=session_id,
+                operation="Session history formatting",
+                diagnostic_ref=f"history:{project_id}:{session_id}",
+            )
         lines = [
-            f"<b>History for {escape_html(project_id)} / {escape_html(session_id)}</b>",
+            bold(f"History for {project_id} / {session_id}"),
             f"Showing the latest {len(messages)} message(s) in chronological order.",
         ]
         if len(messages) >= limit:
@@ -711,6 +963,5 @@ class CommandService:
                 f"(up to {MAX_HISTORY_LIMIT})."
             )
         lines.append("")
-        rendered = [escape_html(format_session_message(message)) for message in messages]
         lines.append("\n\n".join(rendered))
         return "\n".join(lines)

@@ -56,7 +56,9 @@ uv run python -m telegram_supervisor.main
 
 Configuration is supplied through environment variables; `.env.example` is a template and is not loaded automatically. Required variables are `TELEGRAM_BOT_TOKEN`, `TELEGRAM_AUTHORIZED_USER_IDS`, and `OPENCODE_PROJECTS`. `SUPERVISOR_DATABASE_PATH` optionally sets the SQLite file path (default `supervisor.db`). Never commit credentials.
 
-Telegram commands: `/start`, `/help`, `/projects`, `/task <project> <prompt>`, `/status [task_id]`, `/cancel <task_id>`, `/sessions <project> [limit]`, `/session <project> <session_id|number>`, `/history <project> <session_id|number> [limit]`. Every command enforces the authorized-user allowlist before taking action. Responses use Telegram HTML formatting, escape dynamic content, and split long messages; `/sessions` numbers are scoped to the authorized user and project for the current process.
+Telegram commands: `/start`, `/help`, `/projects`, `/task <project> <prompt>`, `/status [task_id]`, `/cancel <task_id>`, `/sessions <project> [limit]`, `/session <project> <session_id|number>`, `/history <project> <session_id|number> [limit]`. Every command enforces the authorized-user allowlist before taking action. Responses use centralized Telegram HTML rendering/validation, escape all dynamic content, and split long messages into independently valid chunks; `/sessions` numbers are scoped to the authorized user and project for the current process.
+
+Logs are timestamped and contextual (`project`, `task`, `session`, operation/stage, sanitized error details). `SUPERVISOR_LOG_LEVEL` defaults to `INFO`; set `DEBUG` for detailed request/parsing lifecycle logs. The global Telegram error handler logs unexpected exceptions with tracebacks and sends a safe fallback reply without stopping polling.
 
 ## Live Mock Integration Tests
 
