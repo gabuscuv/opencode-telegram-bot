@@ -22,6 +22,10 @@ from telegram_supervisor.opencode_models import (
 )
 from telegram_supervisor.persistence import TaskStore, TaskStoreError
 from telegram_supervisor.session_history import analyze_messages, format_completion_details
+from telegram_supervisor.session_state import (
+    SessionOverview,
+    resolve_session_activity,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -223,6 +227,156 @@ class Supervisor:
         if project is None:
             raise UnknownProjectError(project_id, self._project_order)
         return project
+
+    async def get_active_sessions(self, project_id: str) -> dict[str, str]:
+        """Return active OpenCode sessions for a project as session ID -> status type."""
+
+        self._ensure_started()
+        self._ensure_known_project(project_id)
+        client = self._clients[project_id]
+        active, error = await self._load_active_sessions(project_id, client)
+        if active is None:
+            if error:
+                raise SupervisorError(
+                    f"Could not retrieve active sessions for project {project_id!r}: {error}"
+                )
+            raise SupervisorError(
+                f"Active-session status is unavailable for project {project_id!r}"
+            )
+        return active
+
+    async def _load_active_sessions(
+        self,
+        project_id: str,
+        client: OpenCodeClient,
+    ) -> tuple[dict[str, str] | None, str | None]:
+        getter = getattr(client, "get_active_sessions", None)
+        if not callable(getter):
+            return None, "OpenCode client does not expose active-session status"
+        try:
+            active = await getter()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            detail = self._safe_error_text(exc)
+            logger.warning(
+                "session.active.failed project=%s operation=get_active_sessions error=%s",
+                project_id,
+                detail,
+            )
+            return None, detail
+        if not isinstance(active, dict):
+            logger.warning(
+                "session.active.invalid project=%s actual_type=%s",
+                project_id,
+                type(active).__name__,
+            )
+            return None, "Active-session response had an unexpected format"
+        return {str(session_id): str(status) for session_id, status in active.items()}, None
+
+    async def _build_session_overview(
+        self,
+        project_id: str,
+        client: OpenCodeClient,
+        session: SessionInfo,
+        *,
+        active_sessions: dict[str, str] | None,
+        active_error: str | None,
+        include_latest_message: bool,
+    ) -> SessionOverview:
+        activity = resolve_session_activity(
+            session,
+            active_sessions=active_sessions,
+            active_query_error=active_error,
+        )
+        latest_message = None
+        latest_message_error = None
+        if include_latest_message:
+            try:
+                messages = await client.get_messages(session.id, limit=1, order="desc")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                latest_message_error = "Session messages could not be retrieved or parsed"
+                logger.warning(
+                    "session.latest_message.failed project=%s session=%s error=%s",
+                    project_id,
+                    session.id,
+                    self._safe_error_text(exc),
+                )
+            else:
+                if messages.data:
+                    latest_message = messages.data[0]
+        return SessionOverview(
+            project_id=project_id,
+            session=session,
+            activity=activity,
+            latest_message=latest_message,
+            latest_message_error=latest_message_error,
+        )
+
+    async def get_session_overview(
+        self,
+        project_id: str,
+        session_id: str,
+        *,
+        include_latest_message: bool = True,
+    ) -> SessionOverview:
+        """Retrieve one session with separate activity and latest-message metadata."""
+
+        self._ensure_started()
+        self._ensure_known_project(project_id)
+        client = self._clients[project_id]
+        session = await client.get_session(session_id)
+        active_sessions, active_error = await self._load_active_sessions(project_id, client)
+        return await self._build_session_overview(
+            project_id,
+            client,
+            session,
+            active_sessions=active_sessions,
+            active_error=active_error,
+            include_latest_message=include_latest_message,
+        )
+
+    async def inspect_sessions(
+        self,
+        project_id: str,
+        *,
+        limit: int | None = None,
+        order: Literal["asc", "desc"] | None = "desc",
+        search: str | None = None,
+        include_latest_message: bool = True,
+    ) -> list[SessionOverview]:
+        """List sessions with execution activity and optional latest-message data."""
+
+        self._ensure_started()
+        self._ensure_known_project(project_id)
+        client = self._clients[project_id]
+        logger.info(
+            "session.inspect project=%s limit=%s order=%s search=%s",
+            project_id,
+            limit,
+            order,
+            "set" if search else "none",
+        )
+        page = await client.list_sessions(limit=limit, order=order, search=search)
+        if not page.data:
+            return []
+        active_sessions, active_error = await self._load_active_sessions(project_id, client)
+        semaphore = asyncio.Semaphore(5)
+
+        async def build(session: SessionInfo) -> SessionOverview:
+            async with semaphore:
+                return await self._build_session_overview(
+                    project_id,
+                    client,
+                    session,
+                    active_sessions=active_sessions,
+                    active_error=active_error,
+                    include_latest_message=include_latest_message,
+                )
+
+        return list(await asyncio.gather(*(build(session) for session in page.data)))
 
     async def list_sessions(
         self,
@@ -673,17 +827,92 @@ class Supervisor:
             return "terminal"
 
         if task.status is TaskStatus.DISPATCHING:
+            active_sessions, active_error = await self._load_active_sessions(project.id, client)
+            if active_sessions is None:
+                logger.warning(
+                    "task.recovery.session_state_unknown project=%s task=%s session=%s "
+                    "operation=active_sessions error=%s",
+                    task.project_id,
+                    task.id,
+                    task.session_id,
+                    active_error or "unavailable",
+                )
+                return "retry"
+            if task.session_id in active_sessions:
+                await self._transition_and_persist(task, TaskStatus.RUNNING)
+                logger.info(
+                    "task.recovery.detected_running project=%s task=%s session=%s",
+                    task.project_id,
+                    task.id,
+                    task.session_id,
+                )
+                return "monitor"
+            try:
+                messages = await client.get_messages(task.session_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "task.recovery.get_messages_failed project=%s task=%s session=%s error=%s",
+                    task.project_id,
+                    task.id,
+                    task.session_id,
+                    self._safe_error_text(exc),
+                )
+                return "retry"
+            idle = messages.latest_idle
+            if idle is not None:
+                await self._finalize_outcome(project, client, task, idle.outcome)
+                return "terminal"
             await self._finalize_task(
                 task,
                 TaskStatus.FAILED,
                 outcome="failed",
                 error=(
-                    "Outcome unknown after restart: session did not reach a "
-                    "confirmed terminal outcome after dispatch"
+                    "Outcome unknown after restart: session is not active and did not "
+                    "record a terminal outcome after dispatch"
                 ),
                 failure_stage="recovery",
             )
             return "terminal"
+
+        if task.status is TaskStatus.RUNNING:
+            active_sessions, active_error = await self._load_active_sessions(project.id, client)
+            if active_sessions is None:
+                logger.warning(
+                    "task.recovery.session_state_unknown project=%s task=%s session=%s "
+                    "operation=active_sessions error=%s",
+                    task.project_id,
+                    task.id,
+                    task.session_id,
+                    active_error or "unavailable",
+                )
+                return "retry"
+            if task.session_id not in active_sessions:
+                try:
+                    messages = await client.get_messages(task.session_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "task.recovery.get_messages_failed project=%s task=%s session=%s error=%s",
+                        task.project_id,
+                        task.id,
+                        task.session_id,
+                        self._safe_error_text(exc),
+                    )
+                    return "retry"
+                idle = messages.latest_idle
+                if idle is not None:
+                    await self._finalize_outcome(project, client, task, idle.outcome)
+                    return "terminal"
+                logger.info(
+                    "task.recovery.session_not_active_holding project=%s task=%s session=%s",
+                    task.project_id,
+                    task.id,
+                    task.session_id,
+                )
+            return "monitor"
 
         if task.status is TaskStatus.INTERRUPTING:
             try:
@@ -1058,6 +1287,32 @@ class Supervisor:
         if session.outcome is not None:
             await self._finalize_outcome(project, client, task, session.outcome)
             return "terminal" if task.is_terminal else "active"
+
+        active_sessions, active_error = await self._load_active_sessions(project.id, client)
+        if active_sessions is None:
+            logger.warning(
+                "task.reconcile.session_state_unknown project=%s task=%s session=%s "
+                "operation=active_sessions error=%s",
+                project.id,
+                task.id,
+                task.session_id,
+                active_error or "unavailable",
+            )
+            return "error"
+        if task.session_id in active_sessions:
+            try:
+                await client.get_messages(task.session_id, limit=1, order="desc")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "task.reconcile.latest_message_failed project=%s task=%s session=%s error=%s",
+                    project.id,
+                    task.id,
+                    task.session_id,
+                    self._safe_error_text(exc),
+                )
+            return "active"
 
         try:
             messages = await client.get_messages(task.session_id)

@@ -75,6 +75,7 @@ class FakeSession:
     created_at: float = 1.0
     updated_at: float = 2.0
     messages: list[dict[str, Any]] | None = None
+    active: bool = False
 
 
 class FakeOpenCodeClient:
@@ -89,6 +90,8 @@ class FakeOpenCodeClient:
         self.get_messages_calls: list[str] = []
         self.get_messages_queries: list[dict[str, Any]] = []
         self.list_sessions_calls: list[dict[str, Any]] = []
+        self.get_active_sessions_calls = 0
+        self.active_sessions_override: dict[str, str] | None = None
         self.interrupt_calls: list[str] = []
         self.subscribe_calls = 0
         self.closed_streams = 0
@@ -101,10 +104,12 @@ class FakeOpenCodeClient:
         self.get_session_errors: deque[BaseException | None] = deque()
         self.get_messages_errors: deque[BaseException | None] = deque()
         self.list_sessions_errors: deque[BaseException | None] = deque()
+        self.active_sessions_errors: deque[BaseException | None] = deque()
         self.interrupt_errors: deque[BaseException | None] = deque()
         self.get_session_always_error: BaseException | None = None
         self.get_messages_always_error: BaseException | None = None
         self.list_sessions_always_error: BaseException | None = None
+        self.active_sessions_always_error: BaseException | None = None
         self.interrupt_result = True
         self.auto_complete_interrupt = True
         self.create_session_gate: asyncio.Event | None = None
@@ -256,6 +261,7 @@ class FakeOpenCodeClient:
         if mark_terminal:
             session.outcome = "interrupted"
             session.idle_outcome = "interrupted"
+            session.active = False
         self.emit_event(
             session_id,
             "session.execution.interrupted",
@@ -272,6 +278,7 @@ class FakeOpenCodeClient:
     ) -> None:
         session = self._require_session(session_id)
         session.outcome = "succeeded"
+        session.active = False
         session.reply_text = reply
         session.idle_outcome = "succeeded"
         if include_started:
@@ -298,6 +305,7 @@ class FakeOpenCodeClient:
         session = self._require_session(session_id)
         error = {"type": error_type, "message": error_message}
         session.outcome = "failed"
+        session.active = False
         session.idle_outcome = "failed"
         session.idle_error = error
         if include_started:
@@ -374,6 +382,18 @@ class FakeOpenCodeClient:
             }
         )
 
+    async def get_active_sessions(self) -> dict[str, str]:
+        self.get_active_sessions_calls += 1
+        self._maybe_raise(self.active_sessions_errors, self.active_sessions_always_error)
+        if self.active_sessions_override is not None:
+            return dict(self.active_sessions_override)
+        return {
+            session_id: "running" for session_id, session in self.sessions.items() if session.active
+        }
+
+    async def list_active_sessions(self) -> dict[str, str]:
+        return await self.get_active_sessions()
+
     async def create_session(self, *, title: str | None = None) -> SessionInfo:
         self.create_session_calls.append(title)
         self._maybe_raise(self.create_session_errors)
@@ -395,6 +415,7 @@ class FakeOpenCodeClient:
         self._maybe_raise(self.prompt_errors)
         session = self._require_session(session_id)
         session.user_prompts.append(prompt)
+        session.active = True
         return InboxUser.model_validate(
             {
                 "id": f"msg_inbox_{len(self.prompt_calls)}",
@@ -436,9 +457,10 @@ class FakeOpenCodeClient:
     async def interrupt(self, session_id: str, *, resume: bool | None = None) -> bool:
         self.interrupt_calls.append(session_id)
         self._maybe_raise(self.interrupt_errors)
-        self._require_session(session_id)
+        session = self._require_session(session_id)
         if not self.interrupt_result:
             return False
+        session.active = False
         if self.auto_complete_interrupt:
             self.emit_interrupted_event(session_id)
         return True

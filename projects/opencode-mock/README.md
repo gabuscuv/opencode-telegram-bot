@@ -39,6 +39,7 @@ Do not attempt to reproduce the entire OpenCode API.
 | Operation | Endpoint | Success response |
 |---|---|---|
 | Server information | `GET /api/info` | `ServerInfo` directly (no `data` wrapper): `version`, `pid`, `hostname`, `urls`, `paths.tmp` |
+| Active sessions | `GET /api/session/active` | `{"data": {"ses_N": {"type": "running"}, ...}}` for sessions with an active execution; missing sessions are idle |
 | Session listing | `GET /api/session` | `SessionsResponse` with `data` and `cursor: {"previous": null, "next": null}` |
 | Session creation | `POST /api/session` | `{"data": Session.Info}` |
 | Session retrieval | `GET /api/session/{sessionID}` | `{"data": Session.Info}` |
@@ -50,6 +51,7 @@ Do not attempt to reproduce the entire OpenCode API.
 Implemented behavior details:
 
 - Session IDs must start with `ses` (`^ses`). Invalid IDs return HTTP `400` `InvalidRequestError`; valid but unknown IDs return HTTP `404` `SessionNotFoundError`.
+- `GET /api/session/active` returns active session IDs mapped to `{"type": "running"}` while an execution task is active; completed/interrupted/failed/idle sessions are absent.
 - `GET /api/session` supports optional `limit`, `order` (`asc`/`desc`, default `desc`), `search` (case-insensitive title contains with `%`/`_` wildcards), `parentID` (`ses...` or `null`), `archived`, `directory`, `project`, and `subpath` query parameters. Non-null `cursor` values return HTTP `400` `InvalidCursorError`; pagination cursors are always `null`.
 - `POST /api/session` accepts the documented optional fields (`id`, `parentID`, `title`, `agent`, `model`, `location`, `metadata`, `permissions`). Reusing an existing `id` returns the existing session unchanged. Child sessions inherit the parent's location and unspecified properties.
 - `POST /api/session/{sessionID}/prompt` validates the documented request fields, including required `text`. The optional `id` must start with `msg_`. Reusing the same ID in the same session returns the original `Session.Inbox.User`; reusing it in another session or for another item returns HTTP `409` `ConflictError`.
@@ -197,7 +199,7 @@ uv run ruff format .
 Tests verify:
 
 - API request and response compatibility.
-- Session listing filters, ordering, limits, validation, and empty lists.
+- Session listing filters, ordering, limits, validation, active-session reporting, and empty lists.
 - Session creation and retrieval, including idempotent IDs and child sessions.
 - Prompt acceptance, validation, idempotency, and busy-session conflicts.
 - Asynchronous execution and separation of acceptance from completion.

@@ -13,6 +13,7 @@ Base URL is configurable per project (for the local mock: `http://127.0.0.1:4096
 | Operation | Method and path | Success response |
 |---|---|---|
 | Server info | `GET /api/info` | `ServerInfo` directly (no wrapper): required `version`, `pid`, `urls`, `paths: {tmp}`; optional `hostname`, `capabilities` |
+| Active sessions | `GET /api/session/active` | `200 {"data": {"ses_...": {"type": "running"}}}` for sessions currently executing; absent sessions are idle |
 | List sessions | `GET /api/session` | `200 {"data": [Session.Info...], "cursor": {"previous": null, "next": null}}`; query `limit`, `order`, `search`, `parentID`, `archived`, `directory`, `project`, `subpath`, `cursor` |
 | Create session | `POST /api/session` | `200 {"data": Session.Info}` |
 | Get session | `GET /api/session/{sessionID}` | `200 {"data": Session.Info}` |
@@ -66,7 +67,7 @@ Reusing the same prompt `id` in the same session returns the original `Session.I
 
 ### Response payload essentials
 
-`Session.Info` (required fields shown; optional fields omitted when null):
+`Session.Info` (required fields shown; optional fields omitted when null; optional timestamps `created`/`updated` may be absent and must not imply completion):
 
 ```json
 {
@@ -90,6 +91,8 @@ Reusing the same prompt `id` in the same session returns the original `Session.I
   "permissions": []
 }
 ```
+
+Activity semantics: `outcome` is a recorded terminal outcome only, not a current-running status. `GET /api/session/active` is authoritative for active executions; sessions missing from it are idle. The supervisor maps this to `RUNNING`, `IDLE`, `COMPLETED`, `INTERRUPTED`, `FAILED`, or `UNKNOWN`; `UNKNOWN` is used when active-session status cannot be retrieved or outcome is unrecognized and is never collapsed into `COMPLETED`.
 
 `Session.Inbox.User` (prompt acceptance response; acceptance is not completion):
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import re
+import traceback
 from collections.abc import Mapping, Sequence
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -25,6 +27,8 @@ _AUTH_HEADER_PATTERN = re.compile(r"(?i)(authorization\s*[:=]\s*(?:basic|bearer)
 _SECRET_ASSIGNMENT_PATTERN = re.compile(
     r"(?i)((?:password|passwd|token|secret|api[_-]?key)\s*[=:]\s*)[^\s,;&]+"
 )
+_BOT_TOKEN_PATH_PATTERN = re.compile(r"(?i)(/bot)[^/?#\s]+")
+_TELEGRAM_TOKEN_INLINE_PATTERN = re.compile(r"\bbot\d+:[A-Za-z0-9_-]{10,}\b")
 
 
 def redact_url(url: object) -> str:
@@ -54,7 +58,8 @@ def redact_url(url: object) -> str:
             value = "***"
         query_pairs.append((key, value))
     query = urlencode(query_pairs, doseq=True).replace("%2A", "*")
-    return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+    path = _BOT_TOKEN_PATH_PATTERN.sub(r"\1***", parts.path)
+    return urlunsplit((parts.scheme, netloc, path, query, ""))
 
 
 def sanitize_diagnostic_text(
@@ -72,6 +77,7 @@ def sanitize_diagnostic_text(
     text = _AUTH_HEADER_PATTERN.sub(r"\1***", text)
     text = _SECRET_ASSIGNMENT_PATTERN.sub(r"\1***", text)
     text = _URL_PATTERN.sub(lambda match: redact_url(match.group(0)), text)
+    text = _TELEGRAM_TOKEN_INLINE_PATTERN.sub("bot***", text)
     if max_length is not None and len(text) > max_length:
         return f"{text[:max_length].rstrip()}… [truncated; {len(text)} chars total]"
     return text
@@ -92,6 +98,72 @@ def format_exception_summary(exc: BaseException, *, secrets: Sequence[str] = ())
         safe_excerpt = sanitize_diagnostic_text(excerpt, secrets=secrets, max_length=500)
         detail += f" [response excerpt: {safe_excerpt}]"
     return f"{type(exc).__name__}: {detail}"
+
+
+class RedactingLogFilter(logging.Filter):
+    """Sanitize log messages and tracebacks before any handler emits them."""
+
+    def __init__(self, secrets: Sequence[str] = ()) -> None:
+        super().__init__()
+        self.secrets = tuple(secret for secret in secrets if secret)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            message = str(record.msg)
+        record.msg = sanitize_diagnostic_text(
+            message,
+            secrets=self.secrets,
+            max_length=None,
+        )
+        record.args = ()
+        if record.exc_info:
+            exc_type, exc, traceback_obj = record.exc_info
+            if exc is not None:
+                formatted = "".join(traceback.format_exception(exc_type, exc, traceback_obj))
+            else:
+                formatted = "<exception details unavailable>\n"
+            record.exc_text = sanitize_diagnostic_text(
+                formatted,
+                secrets=self.secrets,
+                max_length=None,
+            )
+            record.exc_info = None
+        if record.stack_info:
+            record.stack_info = sanitize_diagnostic_text(
+                record.stack_info,
+                secrets=self.secrets,
+                max_length=None,
+            )
+        return True
+
+
+def install_log_redaction(
+    secrets: Sequence[str] = (),
+    *,
+    logger_names: Sequence[str] = ("httpx", "httpcore", "telegram", "telegram.ext"),
+) -> RedactingLogFilter:
+    """Install a pre-emission redaction filter on HTTP/Telegram loggers and root handlers."""
+
+    log_filter = RedactingLogFilter(secrets)
+    for name in logger_names:
+        logger = logging.getLogger(name)
+        for existing in list(logger.filters):
+            if isinstance(existing, RedactingLogFilter):
+                logger.removeFilter(existing)
+        logger.addFilter(log_filter)
+    root_logger = logging.getLogger()
+    for existing in list(root_logger.filters):
+        if isinstance(existing, RedactingLogFilter):
+            root_logger.removeFilter(existing)
+    root_logger.addFilter(log_filter)
+    for handler in root_logger.handlers:
+        for existing in list(handler.filters):
+            if isinstance(existing, RedactingLogFilter):
+                handler.removeFilter(existing)
+        handler.addFilter(log_filter)
+    return log_filter
 
 
 def format_error_for_user(

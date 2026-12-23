@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from pydantic import ValidationError
 
 from telegram_supervisor.config import Settings
+from telegram_supervisor.diagnostics import install_log_redaction
 from telegram_supervisor.persistence import TaskStore, TaskStoreError
 from telegram_supervisor.supervisor import Supervisor
 from telegram_supervisor.telegram_bot import run_bot
@@ -42,8 +43,17 @@ def format_validation_error(error: ValidationError) -> str:
     return "\n".join(lines)
 
 
-def configure_logging(level_name: str | None = None) -> None:
-    """Configure standard timestamped application logs for container output."""
+def configure_logging(
+    level_name: str | None = None,
+    *,
+    secrets: Sequence[str] = (),
+) -> None:
+    """Configure timestamped logs with pre-emission secret redaction.
+
+    Routine HTTP client INFO logs (including Telegram getUpdates polling) are
+    suppressed unless the Supervisor log level is DEBUG. Sanitized HTTP logs
+    remain available at DEBUG for httpx/httpcore.
+    """
 
     raw_level = (level_name or os.environ.get("SUPERVISOR_LOG_LEVEL", "INFO")).upper()
     level = getattr(logging, raw_level, logging.INFO)
@@ -51,6 +61,10 @@ def configure_logging(level_name: str | None = None) -> None:
         level=level,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    install_log_redaction(secrets)
+    http_level = logging.DEBUG if level <= logging.DEBUG else logging.WARNING
+    logging.getLogger("httpx").setLevel(http_level)
+    logging.getLogger("httpcore").setLevel(http_level)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -70,7 +84,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.check_config:
         return 0
 
-    configure_logging()
+    secrets_to_redact = [settings.telegram_bot_token.get_secret_value()]
+    secrets_to_redact.extend(
+        project.password.get_secret_value()
+        for project in settings.opencode_projects
+        if project.password is not None
+    )
+    configure_logging(secrets=secrets_to_redact)
     store = TaskStore(settings.supervisor_database_path)
     supervisor = Supervisor(
         projects=settings.opencode_projects,

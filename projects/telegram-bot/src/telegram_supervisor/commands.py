@@ -21,14 +21,16 @@ from telegram_supervisor.opencode_errors import (
     OpenCodeProtocolError,
     OpenCodeTimeoutError,
 )
-from telegram_supervisor.opencode_models import SessionInfo, SessionList
+from telegram_supervisor.opencode_models import SessionInfo
 from telegram_supervisor.persistence import TaskStoreError
 from telegram_supervisor.session_history import (
+    format_latest_message_summary,
     format_session_message,
     format_session_summary,
     format_timestamp,
     truncate_text,
 )
+from telegram_supervisor.session_state import SessionActivityState, SessionOverview
 from telegram_supervisor.supervisor import (
     InterruptRequestError,
     InvalidTaskError,
@@ -587,26 +589,70 @@ class CommandService:
             return f"Supervisor task {task.id} ({task.status.value})"
         if session.title and session.title.startswith("Supervisor task "):
             return "Supervisor-managed session (task record unavailable)"
-        return "External/OpenCode session (not created by Supervisor)"
+        return "External / TUI (External/OpenCode session; not created by Supervisor)"
 
-    def _format_session_list(self, project_id: str, session_list: SessionList) -> str:
-        sessions = session_list.data
-        if not sessions:
+    def _format_session_activity_lines(
+        self,
+        overview: SessionOverview,
+        *,
+        include_existence: bool = False,
+    ) -> list[str]:
+        activity = overview.activity
+        lines: list[str] = []
+        if include_existence:
+            lines.append("Existence: present")
+        lines.append(f"Execution activity: {escape_html(activity.state.value)}")
+        if activity.state is SessionActivityState.UNKNOWN:
+            detail = activity.detail or "Active-session status is unavailable"
+            lines.append(f"Activity note: {escape_html(detail)}")
+        if activity.active_status:
+            lines.append(f"Active status: {escape_html(activity.active_status)}")
+        lines.append(
+            f"Last recorded outcome: {escape_html(activity.last_outcome or 'none recorded')}"
+        )
+        return lines
+
+    def _format_session_latest_message_line(self, overview: SessionOverview) -> str:
+        if overview.latest_message is not None:
+            summary = format_latest_message_summary(overview.latest_message)
+            return f"Latest message: {escape_html(summary)}"
+        if overview.latest_message_error:
+            return f"Latest message: unavailable ({escape_html(overview.latest_message_error)})"
+        return "Latest message: none recorded"
+
+    def _format_session_list(
+        self,
+        project_id: str,
+        overviews: list[SessionOverview],
+    ) -> str:
+        if not overviews:
             return f"No sessions found for {escape_html(project_id)}."
-        lines = [bold(f"Recent sessions for {project_id}:")]
-        for index, session in enumerate(sessions, start=1):
+        lines = [
+            bold(f"OpenCode Sessions — {project_id}"),
+            f"Recent sessions for {escape_html(project_id)}:",
+        ]
+        for index, overview in enumerate(overviews, start=1):
+            session = overview.session
             title = session.title or "Untitled session"
-            updated = format_timestamp(session.time.updated) or format_timestamp(
-                session.time.created
-            )
+            created = format_timestamp(overview.created_at)
+            last_activity = format_timestamp(overview.last_activity_at)
             lines.append("")
             lines.append(bold(f"{index}. {title}"))
-            if updated:
-                lines.append(f"   Updated: {escape_html(updated)}")
-            lines.append(f"   Session: {escape_html(session.id)}")
+            lines.append(f"   State: {escape_html(overview.activity.state.value)}")
             lines.append(f"   Origin: {escape_html(self._format_session_origin(session))}")
-            if session.outcome is not None:
-                lines.append(f"   Outcome: {escape_html(session.outcome)}")
+            lines.append(f"   Created: {escape_html(created) if created else 'unknown'}")
+            lines.append(
+                f"   Last activity: {escape_html(last_activity) if last_activity else 'unknown'}"
+            )
+            lines.append(f"   Session: {escape_html(session.id)}")
+            if overview.activity.last_outcome is not None:
+                lines.append(
+                    f"   Last recorded outcome: {escape_html(overview.activity.last_outcome)}"
+                )
+            if overview.activity.state is SessionActivityState.UNKNOWN:
+                detail = overview.activity.detail or "Active-session status is unavailable"
+                lines.append(f"   Activity note: {escape_html(detail)}")
+            lines.append(f"   {self._format_session_latest_message_line(overview)}")
         lines.append("")
         lines.append(
             escape_html(
@@ -689,7 +735,7 @@ class CommandService:
             return escape_html(limit_error)
         assert limit is not None
         try:
-            session_list = await self._supervisor.list_sessions(
+            overviews = await self._supervisor.inspect_sessions(
                 project_id,
                 limit=limit,
                 order="desc",
@@ -710,9 +756,9 @@ class CommandService:
         except SupervisorError as exc:
             return f"Could not list sessions: {escape_html(str(exc))}"
         self._session_selections[(user_id, project_id)] = [
-            session.id for session in session_list.data
+            overview.session.id for overview in overviews
         ]
-        return self._format_session_list(project_id, session_list)
+        return self._format_session_list(project_id, overviews)
 
     async def _handle_session(self, user_id: int, command: ParsedCommand) -> str:
         if len(command.args) != 2:
@@ -727,7 +773,11 @@ class CommandService:
         assert session_id is not None
 
         try:
-            session = await self._supervisor.get_session(project_id, session_id)
+            overview = await self._supervisor.get_session_overview(
+                project_id,
+                session_id,
+                include_latest_message=True,
+            )
         except UnknownProjectError as exc:
             return self._unknown_project_message(exc)
         except SupervisorStateError as exc:
@@ -775,6 +825,7 @@ class CommandService:
             )
         except SupervisorError as exc:
             return f"Could not retrieve session: {escape_html(str(exc))}"
+        session = overview.session
 
         summary_text: str
         try:
@@ -824,14 +875,24 @@ class CommandService:
                     diagnostic_ref=f"summary:{project_id}:{session_id}",
                 )
 
+        created = format_timestamp(overview.created_at)
+        last_activity = format_timestamp(overview.last_activity_at)
+        task = self._session_task(session.id)
+        associated_task = (
+            f"Supervisor task {task.id} ({task.status.value})"
+            if task is not None
+            else "none (external/TUI session)"
+        )
         lines = [
             bold(f"Session: {session.id}"),
             f"Project: {escape_html(project_id)}",
             f"Title: {escape_html(session.title or 'Untitled session')}",
+            *self._format_session_activity_lines(overview, include_existence=True),
             f"Origin: {escape_html(self._format_session_origin(session))}",
-            f"Outcome: {escape_html(session.outcome or 'not recorded')}",
-            f"Created: {escape_html(format_timestamp(session.time.created) or 'unknown')}",
-            f"Updated: {escape_html(format_timestamp(session.time.updated) or 'unknown')}",
+            f"Associated Supervisor task: {escape_html(associated_task)}",
+            f"Created: {escape_html(created) if created else 'unknown'}",
+            f"Last activity: {escape_html(last_activity) if last_activity else 'unknown'}",
+            self._format_session_latest_message_line(overview),
         ]
         if session.agent:
             lines.append(f"Agent: {escape_html(session.agent)}")
@@ -953,10 +1014,35 @@ class CommandService:
                 operation="Session history formatting",
                 diagnostic_ref=f"history:{project_id}:{session_id}",
             )
-        lines = [
-            bold(f"History for {project_id} / {session_id}"),
-            f"Showing the latest {len(messages)} message(s) in chronological order.",
-        ]
+        overview: SessionOverview | None = None
+        get_overview = getattr(self._supervisor, "get_session_overview", None)
+        if callable(get_overview):
+            try:
+                overview = await get_overview(
+                    project_id,
+                    session_id,
+                    include_latest_message=False,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._log_session_error(
+                    "Retrieving history session metadata",
+                    project_id,
+                    exc,
+                    session_id=session_id,
+                )
+        lines = [bold(f"History for {project_id} / {session_id}")]
+        if overview is not None:
+            session = overview.session
+            last_activity = format_timestamp(overview.last_activity_at)
+            lines.append(f"Title: {escape_html(session.title or 'Untitled session')}")
+            lines.extend(self._format_session_activity_lines(overview))
+            lines.append(f"Origin: {escape_html(self._format_session_origin(session))}")
+            lines.append(
+                f"Last activity: {escape_html(last_activity) if last_activity else 'unknown'}"
+            )
+        lines.append(f"Showing the latest {len(messages)} message(s) in chronological order.")
         if len(messages) >= limit:
             lines.append(
                 "Older messages may be omitted; request a larger limit "

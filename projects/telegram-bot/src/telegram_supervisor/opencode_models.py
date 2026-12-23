@@ -41,8 +41,8 @@ class PermissionRule(_ResponseModel):
 
 
 class SessionTime(_ResponseModel):
-    created: float
-    updated: float
+    created: float | None = None
+    updated: float | None = None
     busy: float | None = None
     idle: float | None = None
     viewed: float | None = None
@@ -69,12 +69,22 @@ class SessionInfo(_ResponseModel):
     model: ModelRef | None = None
     cost: float = 0.0
     tokens: TokenUsage = Field(default_factory=TokenUsage)
-    outcome: Literal["succeeded", "failed", "interrupted"] | None = None
-    time: SessionTime
+    outcome: str | None = None
+    time: SessionTime = Field(default_factory=SessionTime)
     title: str | None = None
     metadata: dict[str, Any] | None = None
     permissions: list[PermissionRule] | None = None
     location: LocationRef
+
+
+class SessionActive(_ResponseModel):
+    """One entry in ``GET /api/session/active``; 2.6.7 currently uses ``running``."""
+
+    type: str
+
+
+class ActiveSessions(_ResponseModel):
+    data: dict[str, SessionActive]
 
 
 class CreatedTime(_ResponseModel):

@@ -179,6 +179,15 @@ class MockState:
 
     # --- Sessions ---------------------------------------------------------
 
+    def active_sessions(self) -> dict[str, str]:
+        """Return deterministic active-session status map for running executions."""
+
+        return {
+            session.id: "running"
+            for session in self.sessions.values()
+            if session.execution is not None
+        }
+
     def get_session(self, session_id: str) -> MockSession:
         session = self.sessions.get(session_id)
         if session is None:

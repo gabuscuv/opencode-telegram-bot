@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Literal, Never, Protocol, Self, TypeVar, runtime_checkable
@@ -25,6 +26,7 @@ from telegram_supervisor.opencode_errors import (
     OpenCodeTimeoutError,
 )
 from telegram_supervisor.opencode_models import (
+    ActiveSessions,
     InboxUser,
     OpenCodeEvent,
     ServerInfo,
@@ -76,6 +78,10 @@ class OpenCodeClient(Protocol):
         cursor: str | None = None,
     ) -> SessionList:
         """List sessions on the configured OpenCode instance."""
+        ...
+
+    async def get_active_sessions(self) -> dict[str, str]:
+        """Return currently active sessions mapped to their active status type."""
         ...
 
     async def create_session(self, *, title: str | None = None) -> SessionInfo:
@@ -487,11 +493,13 @@ class HttpOpenCodeClient:
     ) -> dict[str, Any]:
         operation = f"{method} {path}"
         logger.debug(
-            "opencode.request project=%s method=%s path=%s",
+            "opencode.request project=%s instance=%s method=%s path=%s",
             self._project_id,
+            self._safe_base_url,
             method,
             path,
         )
+        started_at = time.perf_counter()
         try:
             response = await self._client.request(
                 method,
@@ -500,6 +508,15 @@ class HttpOpenCodeClient:
                 params=params,
             )
         except httpx.TimeoutException as exc:
+            logger.debug(
+                "opencode.request.failed project=%s instance=%s method=%s path=%s "
+                "duration_ms=%.2f category=timeout",
+                self._project_id,
+                self._safe_base_url,
+                method,
+                path,
+                (time.perf_counter() - started_at) * 1000,
+            )
             raise self._timeout_error(
                 operation,
                 method=method,
@@ -507,6 +524,15 @@ class HttpOpenCodeClient:
                 exc=exc,
             ) from exc
         except httpx.HTTPError as exc:
+            logger.debug(
+                "opencode.request.failed project=%s instance=%s method=%s path=%s "
+                "duration_ms=%.2f category=connection",
+                self._project_id,
+                self._safe_base_url,
+                method,
+                path,
+                (time.perf_counter() - started_at) * 1000,
+            )
             raise self._connection_error(
                 operation,
                 method=method,
@@ -514,12 +540,15 @@ class HttpOpenCodeClient:
                 exc=exc,
             ) from exc
 
+        duration_ms = (time.perf_counter() - started_at) * 1000
         logger.debug(
-            "opencode.response project=%s method=%s path=%s status=%s",
+            "opencode.response project=%s instance=%s method=%s path=%s status=%s duration_ms=%.2f",
             self._project_id,
+            self._safe_base_url,
             method,
             path,
             response.status_code,
+            duration_ms,
         )
         if response.status_code >= 400:
             self._raise_http_error(response, method=method, path=path)
@@ -613,6 +642,28 @@ class HttpOpenCodeClient:
                 max_length=500,
             ),
         )
+
+    async def get_active_sessions(self) -> dict[str, str]:
+        path = "/api/session/active"
+        payload = await self._request_json("GET", path)
+        active = self._parse_model(
+            ActiveSessions,
+            payload,
+            context="active sessions response",
+            method="GET",
+            path=path,
+            response_excerpt=sanitize_diagnostic_text(
+                str(payload),
+                secrets=self._secrets,
+                max_length=500,
+            ),
+        )
+        return {session_id: item.type for session_id, item in active.data.items()}
+
+    async def list_active_sessions(self) -> dict[str, str]:
+        """Alias matching the OpenCode ``session.active`` operation name."""
+
+        return await self.get_active_sessions()
 
     async def create_session(self, *, title: str | None = None) -> SessionInfo:
         body: dict[str, Any] = {}

@@ -22,6 +22,10 @@ from telegram_supervisor.opencode_client import HttpOpenCodeClient
 from telegram_supervisor.opencode_errors import OpenCodeHTTPError
 from telegram_supervisor.opencode_models import AssistantMessage, OpenCodeEvent
 from telegram_supervisor.persistence import TaskStore
+from telegram_supervisor.session_state import (
+    SessionActivityState,
+    resolve_session_activity,
+)
 from telegram_supervisor.supervisor import Supervisor
 from tests.support import wait_until
 
@@ -122,6 +126,33 @@ async def test_session_creation_and_missing_or_invalid_errors() -> None:
             await client.interrupt("ses_missing")
         assert missing_interrupt.value.status_code == 404
         assert missing_interrupt.value.tag == "SessionNotFoundError"
+
+
+async def test_active_session_activity_lifecycle() -> None:
+    await set_scenario("never_complete")
+    try:
+        async with make_client() as client:
+            session = await client.create_session(title="activity lifecycle")
+            active = await client.get_active_sessions()
+            assert session.id not in active
+
+            accepted = await client.send_prompt(session.id, "stay running")
+            assert accepted.session_id == session.id
+            active = await client.get_active_sessions()
+            assert active == {session.id: "running"}
+
+            info = await client.get_session(session.id)
+            running = resolve_session_activity(info, active_sessions=active)
+            assert running.state is SessionActivityState.RUNNING
+
+            assert await client.interrupt(session.id) is True
+            active = await client.get_active_sessions()
+            assert session.id not in active
+            info = await client.get_session(session.id)
+            interrupted = resolve_session_activity(info, active_sessions=active)
+            assert interrupted.state is SessionActivityState.INTERRUPTED
+    finally:
+        await set_scenario("success")
 
 
 async def test_prompt_success_lifecycle_and_messages() -> None:

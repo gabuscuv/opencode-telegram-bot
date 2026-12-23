@@ -121,6 +121,31 @@ async def test_list_sessions_validation_and_empty_result() -> None:
         )
 
 
+async def test_active_sessions_reports_only_running_executions() -> None:
+    async with api_client(fast_settings(slow_delay=1.0)) as (client, _app):
+        initial = await client.get("/api/session/active")
+        assert initial.status_code == 200
+        assert initial.json() == {"data": {}}
+
+        completed_session = await create_session(client, title="Completed")
+        await prompt_session(client, completed_session["id"], "quick")
+        await wait_for_idle(client, completed_session["id"])
+        after_complete = await client.get("/api/session/active")
+        assert after_complete.json() == {"data": {}}
+
+        slow_session = await create_session(client, title="Slow")
+        await prompt_session(client, slow_session["id"], "slow work")
+        active = await client.get("/api/session/active")
+        assert active.status_code == 200
+        assert active.json() == {"data": {slow_session["id"]: {"type": "running"}}}
+
+        interrupted = await client.post(f"/api/session/{slow_session['id']}/interrupt")
+        assert interrupted.status_code == 200
+        assert interrupted.json() == {"interrupted": True}
+        after_interrupt = await client.get("/api/session/active")
+        assert after_interrupt.json() == {"data": {}}
+
+
 async def test_externally_populated_messages_can_be_limited_and_ordered() -> None:
     async with api_client(fast_settings()) as (client, _app):
         session = await create_session(client, title="History")

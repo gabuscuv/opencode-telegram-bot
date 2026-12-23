@@ -530,6 +530,74 @@ def _format_user_attachments(message: UserMessage) -> str:
     return "\n".join(notes)
 
 
+def format_latest_message_summary(
+    message: object,
+    *,
+    max_length: int = 160,
+) -> str:
+    """Return a concise one-line description of the latest session message."""
+
+    timestamp = format_timestamp(_message_time(message))
+    prefix = f"[{timestamp}] " if timestamp else ""
+    if isinstance(message, UserMessage):
+        author = "User"
+        body = message.text
+    elif isinstance(message, AssistantMessage):
+        author = "Assistant"
+        body = message.text.strip()
+        if not body:
+            reasoning = message.reasoning_text.strip()
+            if reasoning:
+                body = f"[reasoning] {reasoning}"
+            elif message.tool_parts:
+                names = ", ".join(tool.name for tool in message.tool_parts[:3])
+                body = f"[tool activity: {names}]"
+            else:
+                body = "(no content)"
+    elif isinstance(message, IdleMessage):
+        author = "Idle"
+        error_text = _error_text(message.error)
+        body = message.outcome
+        if error_text:
+            body += f" ({error_text})"
+    elif isinstance(message, SystemMessage):
+        author = "System"
+        body = message.text
+    elif isinstance(message, SyntheticMessage):
+        author = "Synthetic"
+        body = message.text
+    elif isinstance(message, SkillMessage):
+        author = "Skill"
+        body = f"{message.name}: {message.text}"
+    elif isinstance(message, ShellMessage):
+        author = "Shell"
+        body = f"{message.command} [{message.status}]"
+    elif isinstance(message, CompactionMessage):
+        author = "Compaction"
+        body = f"[{message.status}]"
+        if message.summary:
+            body += f" {message.summary}"
+    elif isinstance(message, AgentSwitchedMessage):
+        author = "Agent"
+        body = f"switched to {message.agent}"
+    elif isinstance(message, ModelSwitchedMessage):
+        author = "Model"
+        body = f"switched to {message.model.provider_id}/{message.model.id}"
+    elif isinstance(message, LocationSwitchedMessage):
+        author = "Location"
+        body = f"switched to {message.location.directory}"
+    elif isinstance(message, UnsupportedMessage):
+        author = "Message"
+        body = f"[unsupported message type: {message.type}]"
+    else:
+        author = "Message"
+        body = type(message).__name__
+    compact = " ".join(str(body).split())
+    if len(compact) > max_length:
+        compact = f"{compact[:max_length].rstrip()}… [truncated; {len(str(body))} chars]"
+    return f"{prefix}{author}: {compact}"
+
+
 def format_session_message(
     message: object,
     *,

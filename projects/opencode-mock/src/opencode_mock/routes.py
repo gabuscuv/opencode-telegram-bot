@@ -202,6 +202,15 @@ async def create_session(request: Request) -> JSONResponse:
     return JSONResponse(content={"data": model_json(state.session_info(session))})
 
 
+@router.get("/api/session/active")
+async def list_active_sessions(request: Request) -> JSONResponse:
+    state = _state(request)
+    active = state.active_sessions()
+    return JSONResponse(
+        content={"data": {session_id: {"type": status} for session_id, status in active.items()}}
+    )
+
+
 @router.get("/api/session/{sessionID}")
 async def get_session(sessionID: str, request: Request) -> JSONResponse:
     _require_valid_session_id(sessionID)

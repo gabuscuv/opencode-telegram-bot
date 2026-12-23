@@ -106,3 +106,18 @@
   - Every generated Telegram chunk is independently valid HTML; malformed output is caught and handled without stopping polling.
   - Diagnostics are more verbose in logs and user replies but avoid raw tracebacks, conversation dumps, tokens, passwords, and redacted URL query values.
   - Existing SQLite task metadata gains one nullable `failure_stage` column with backward-compatible initialization migration.
+
+## DEC-011 — Session activity uses active-session endpoint; HTTP logs redact tokens
+
+- **Status:** Accepted
+- **Date:** 2026-12-23
+- **Context:** `Session.Info` has no current-running field; `outcome` is an optional terminal outcome. Treating missing outcome/timestamps or message presence as finished/running caused incorrect activity detection and premature reconciliation. In addition, httpx INFO logs printed Telegram Bot API URLs containing the bot token.
+- **Decision:**
+  - Use `GET /api/session/active` as the authoritative source for current execution activity (`running` entries); missing sessions are idle. Resolve explicit `RUNNING`/`IDLE`/`COMPLETED`/`INTERRUPTED`/`FAILED`/`UNKNOWN` via `session_state.resolve_session_activity`; preserve recorded outcomes separately and report `UNKNOWN` when active state is unavailable/unrecognized.
+  - Extend client/supervisor/mock with active-session endpoint support. `/sessions` and `/session` show state, origin, timestamps (or unknown), latest message (bounded retrieval), and distinguish Existence, Execution activity, Last recorded outcome, and Associated Supervisor task.
+  - Reconciliation and restart recovery check active-session state; currently active sessions (including persisted `DISPATCHING` tasks) resume monitoring, unknown active state retries/holds non-terminal state, and historical idle messages cannot finalize an active session. Recovery only fails inactive sessions with no terminal outcome/idle confirmation.
+  - Install pre-emission `RedactingLogFilter` on `httpx`, `httpcore`, `telegram`, and root handlers; redact `/bot<token>/` URL paths, authorization headers, sensitive query values, configured secrets, and tracebacks. Suppress routine HTTP INFO polling at default INFO; sanitized HTTP diagnostics remain at DEBUG with project/method/path/status/duration.
+- **Consequences:**
+  - External TUI activity is detectable only when `GET /api/session/active` is supported and reachable; otherwise displayed as `UNKNOWN`. Verified against the mock, not yet against a live OpenCode instance.
+  - The previously leaked Telegram bot token must be rotated via BotFather and production secrets updated.
+  - `/sessions` performs one bounded latest-message request per listed session (max 5 concurrent).

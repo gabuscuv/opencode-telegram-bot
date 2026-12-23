@@ -89,6 +89,40 @@ async def test_list_sessions_uses_contract_query_params_and_parses_response() ->
     assert "subpath" not in request.url.params
 
 
+async def test_get_active_sessions_uses_contract_endpoint_and_parses_map() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await request.aread()
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={"data": {"ses_active": {"type": "running"}}},
+        )
+
+    async with make_client(handler) as client:
+        active = await client.get_active_sessions()
+        alias = await client.list_active_sessions()
+
+    assert active == {"ses_active": "running"}
+    assert alias == {"ses_active": "running"}
+    assert [request.url.path for request in requests] == [
+        "/api/session/active",
+        "/api/session/active",
+    ]
+
+    async def malformed(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": {"ses_1": {"state": "running"}}})
+
+    async with make_client(malformed) as client:
+        with pytest.raises(OpenCodeProtocolError) as exc_info:
+            await client.get_active_sessions()
+    message = str(exc_info.value)
+    assert "active sessions response" in message
+    assert "type" in message
+    assert "GET /api/session/active" in message
+
+
 async def test_list_sessions_empty_response_and_malformed_response() -> None:
     async def empty(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
