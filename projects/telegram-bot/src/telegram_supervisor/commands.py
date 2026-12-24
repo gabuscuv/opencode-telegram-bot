@@ -46,6 +46,11 @@ from telegram_supervisor.supervisor import (
     TaskStateError,
     UnknownProjectError,
 )
+from telegram_supervisor.telegram_callbacks import (
+    CallbackDataError,
+    SessionCallbackCodec,
+    format_callback_error,
+)
 from telegram_supervisor.telegram_formatting import bold, escape_html
 
 logger = logging.getLogger(__name__)
@@ -382,15 +387,12 @@ def format_session_event_notification(notification: SessionEventNotification) ->
         lines.append(f"Associated Supervisor task: {escape_html(associated)}")
     if notification.outcome is not None:
         lines.append(f"Outcome: {escape_html(notification.outcome)}")
+    if notification.summary:
+        lines.append(f"Summary: {escape_html(notification.summary)}")
     if notification.error:
         lines.append(f"Error: {escape_html(notification.error)}")
     if notification.reason:
         lines.append(f"Reason: {escape_html(notification.reason)}")
-    lines.append("")
-    lines.append(
-        f"Use /session {escape_html(notification.project_id)} "
-        f"{escape_html(notification.session_id)} to inspect this session."
-    )
     return "\n".join(lines)
 
 
@@ -401,10 +403,79 @@ class CommandService:
         self,
         supervisor: Supervisor,
         authorization: TelegramAuthorization,
+        *,
+        callback_codec: SessionCallbackCodec | None = None,
     ) -> None:
         self._supervisor = supervisor
         self._authorization = authorization
         self._session_selections: dict[tuple[int, str], list[str]] = {}
+        self._callback_codec = callback_codec or SessionCallbackCodec()
+
+    @property
+    def callback_codec(self) -> SessionCallbackCodec:
+        return self._callback_codec
+
+    async def handle_callback(self, user_id: int | None, data: str | None) -> str:
+        """Validate and execute a Telegram inline-keyboard session callback."""
+
+        if not self._authorization.is_authorized(user_id):
+            return "Unauthorized: you are not allowed to use this bot."
+        if not isinstance(user_id, int) or isinstance(user_id, bool):
+            return "Unauthorized: you are not allowed to use this bot."
+        try:
+            target = self._callback_codec.decode(data)
+        except CallbackDataError as exc:
+            return format_callback_error(
+                f"Invalid or expired session action: {exc}. "
+                "Use /sessions <project> to list sessions."
+            )
+        if target.action == "inspect":
+            return await self.handle_session_inspection(
+                user_id,
+                target.project_id,
+                target.session_id,
+            )
+        return await self.handle_session_history(
+            user_id,
+            target.project_id,
+            target.session_id,
+        )
+
+    async def handle_session_inspection(
+        self,
+        user_id: int,
+        project_id: str,
+        session_id: str,
+    ) -> str:
+        """Reuse the `/session` inspection path for a resolved project/session."""
+
+        return await self._handle_session(
+            user_id,
+            ParsedCommand(
+                name="session",
+                args=(project_id, session_id),
+                raw_args=f"{project_id} {session_id}",
+            ),
+        )
+
+    async def handle_session_history(
+        self,
+        user_id: int,
+        project_id: str,
+        session_id: str,
+        *,
+        limit: int = DEFAULT_HISTORY_LIMIT,
+    ) -> str:
+        """Reuse the `/history` path for a resolved project/session."""
+
+        return await self._handle_history(
+            user_id,
+            ParsedCommand(
+                name="history",
+                args=(project_id, session_id, str(limit)),
+                raw_args=f"{project_id} {session_id} {limit}",
+            ),
+        )
 
     async def handle_message(self, user_id: int | None, text: str | None) -> str:
         """Return the reply text for one Telegram message."""

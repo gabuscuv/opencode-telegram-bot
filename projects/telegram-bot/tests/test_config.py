@@ -207,4 +207,35 @@ def test_proactive_session_notifications_setting_defaults_and_can_be_disabled(
         json.dumps([{"id": "blender", "base_url": "http://opencode-blender:4096"}]),
     )
     monkeypatch.setenv("SUPERVISOR_PROACTIVE_SESSION_NOTIFICATIONS", "false")
-    assert Settings().proactive_session_notifications is False
+    settings = Settings()
+    assert settings.proactive_session_notifications is False
+    assert settings.notification_include_summary is False
+    assert settings.notification_summary_max_chars == 500
+
+
+def test_completion_summary_preferences_validate_and_load_from_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert make_settings().notification_include_summary is False
+    assert make_settings().notification_summary_max_chars == 500
+    configured = make_settings(
+        supervisor_notification_include_summary=True,
+        supervisor_notification_summary_max_chars=240,
+    )
+    assert configured.notification_include_summary is True
+    assert configured.notification_summary_max_chars == 240
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
+    monkeypatch.setenv("TELEGRAM_AUTHORIZED_USER_IDS", "101")
+    monkeypatch.setenv(
+        "OPENCODE_PROJECTS",
+        json.dumps([{"id": "blender", "base_url": "http://opencode-blender:4096"}]),
+    )
+    monkeypatch.setenv("SUPERVISOR_NOTIFICATION_INCLUDE_SUMMARY", "true")
+    monkeypatch.setenv("SUPERVISOR_NOTIFICATION_SUMMARY_MAX_CHARS", "180")
+    env_settings = Settings()
+    assert env_settings.notification_include_summary is True
+    assert env_settings.notification_summary_max_chars == 180
+
+    with pytest.raises(ValidationError):
+        make_settings(supervisor_notification_summary_max_chars=0)

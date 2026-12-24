@@ -41,7 +41,7 @@
 ## Main-Agent Validation Evidence
 
 - `projects/opencode-mock`: `uv run pytest -q` -> 34 passed (session-list and active-session coverage); Ruff check/format clean.
-- `projects/telegram-bot`: unit/fake tests, live-mock integration tests, and hardening regressions (HTML escaping/validation/splitting, rich diagnostics, global Telegram error handler, failure stages, logging redaction, active-session state, restart/reconciliation, proactive session monitor/dedup/reconnect tests) added; Ruff check/format clean.
+- `projects/telegram-bot`: unit/fake tests, live-mock integration tests, and hardening regressions (HTML escaping/validation/splitting, rich diagnostics, global Telegram error handler, failure stages, logging redaction, active-session state, restart/reconciliation, proactive session monitor/dedup/reconnect, inline session callback buttons, concise completion notifications/summary options) added; Ruff check/format clean.
 - Live mock: started locally on loopback with admin enabled, `/api/info` returned version `2.6.7`, then `OPENCODE_MOCK_BASE_URL=... uv run pytest tests/test_mock_integration.py -q` -> 11 passed; mock stopped cleanly.
 - Configuration checks: `--help` works without config; missing `--check-config` exits 2 with safe field errors; valid `--check-config` exits 0 with safe summary and no MCP/OpenCode/Telegram network calls.
 - Dependency gate compliance: Phase A mock and independent Telegram foundation were completed first; mock was reviewed/accepted and `INTERFACES.md` updated before Phase C implemented HTTP/SSE integration.

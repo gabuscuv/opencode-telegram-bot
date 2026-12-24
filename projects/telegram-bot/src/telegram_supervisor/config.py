@@ -68,6 +68,8 @@ class Settings(BaseSettings):
     opencode_projects: Annotated[list[ProjectConfig], NoDecode]
     supervisor_database_path: str = Field(default="supervisor.db", min_length=1)
     supervisor_proactive_session_notifications: bool = True
+    supervisor_notification_include_summary: bool = False
+    supervisor_notification_summary_max_chars: int = Field(default=500, ge=1, le=4000)
 
     @field_validator("telegram_bot_token")
     @classmethod
@@ -141,6 +143,18 @@ class Settings(BaseSettings):
         """Whether proactive OpenCode session/execution notifications are enabled."""
 
         return self.supervisor_proactive_session_notifications
+
+    @property
+    def notification_include_summary(self) -> bool:
+        """Whether completion notifications include a short final assistant summary."""
+
+        return self.supervisor_notification_include_summary
+
+    @property
+    def notification_summary_max_chars(self) -> int:
+        """Maximum character length of an included completion summary."""
+
+        return self.supervisor_notification_summary_max_chars
 
     def safe_summary(self) -> str:
         """Return a log-safe summary containing no credentials."""

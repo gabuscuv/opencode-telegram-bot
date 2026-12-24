@@ -10,6 +10,7 @@ from telegram import Update
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -37,6 +38,10 @@ from telegram_supervisor.session_monitor import (
     SessionEventNotification,
 )
 from telegram_supervisor.supervisor import Supervisor
+from telegram_supervisor.telegram_callbacks import (
+    SessionCallbackCodec,
+    build_session_keyboard,
+)
 from telegram_supervisor.telegram_formatting import render_telegram_chunks
 
 logger = logging.getLogger(__name__)
@@ -213,11 +218,18 @@ async def send_session_event_notification(
     user_ids: tuple[int, ...] | list[int] | frozenset[int],
     *,
     secrets: tuple[str, ...] = (),
+    callback_codec: SessionCallbackCodec | None = None,
 ) -> None:
     """Broadcast one proactive session notification to authorized Telegram users."""
 
+    codec = callback_codec or SessionCallbackCodec()
     try:
         chunks = render_telegram_chunks(format_session_event_notification(notification))
+        keyboard = build_session_keyboard(
+            notification.project_id,
+            notification.session_id,
+            codec,
+        )
     except Exception as exc:
         logger.error(
             "telegram.session_notification.render_failed project=%s session=%s kind=%s error=%s",
@@ -239,6 +251,7 @@ async def send_session_event_notification(
                         chat_id=user_id,
                         text=chunk,
                         parse_mode=TELEGRAM_PARSE_MODE,
+                        reply_markup=keyboard,
                     )
         except Exception as exc:
             logger.error(
@@ -254,6 +267,79 @@ async def send_session_event_notification(
                     max_length=1000,
                 ),
             )
+
+
+async def handle_callback_query(
+    update: object,
+    context: Any,
+    *,
+    command_service: CommandService,
+    secrets: tuple[str, ...] = (),
+) -> None:
+    """Answer an inline callback query and execute its existing session action."""
+
+    query = getattr(update, "callback_query", None)
+    if query is None:
+        return
+    try:
+        await query.answer()
+    except Exception as exc:
+        logger.warning(
+            "telegram.callback.answer_failed error=%s",
+            sanitize_diagnostic_text(
+                format_exception_summary(exc, secrets=secrets),
+                secrets=secrets,
+                max_length=800,
+            ),
+        )
+    user = getattr(query, "from_user", None)
+    user_id = getattr(user, "id", None)
+    try:
+        reply = await command_service.handle_callback(
+            user_id,
+            getattr(query, "data", None),
+        )
+    except Exception as exc:
+        logger.error(
+            "telegram.callback.failed user_id=%s error=%s",
+            user_id,
+            sanitize_diagnostic_text(
+                format_exception_summary(exc, secrets=secrets),
+                secrets=secrets,
+                max_length=1000,
+            ),
+        )
+        reply = (
+            "⚠️ The Supervisor could not process that session action. "
+            "The error has been logged. Please try /sessions or /help."
+        )
+    if not reply:
+        return
+    message = getattr(query, "message", None)
+    chat_id = getattr(message, "chat_id", None)
+    if chat_id is None:
+        chat_id = user_id
+    if chat_id is None:
+        return
+    try:
+        for chunk in render_telegram_chunks(reply):
+            if chunk:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=chunk,
+                    parse_mode=TELEGRAM_PARSE_MODE,
+                )
+    except Exception as exc:
+        logger.error(
+            "telegram.callback.reply_failed user_id=%s chat_id=%s error=%s",
+            user_id,
+            chat_id,
+            sanitize_diagnostic_text(
+                format_exception_summary(exc, secrets=secrets),
+                secrets=secrets,
+                max_length=1000,
+            ),
+        )
 
 
 def build_application(
@@ -277,6 +363,8 @@ def build_application(
             settings.opencode_projects,
             state_store=NotificationStateStore(settings.database_path),
             task_lookup=supervisor.get_task_by_session,
+            include_completion_summary=settings.notification_include_summary,
+            summary_max_chars=settings.notification_summary_max_chars,
         )
 
     async def post_init(application_instance: Any) -> None:
@@ -302,6 +390,7 @@ def build_application(
                     notification,
                     settings.telegram_authorized_user_ids,
                     secrets=(bot_token,),
+                    callback_codec=command_service.callback_codec,
                 )
 
             monitor.set_notification_callback(notify_session_event)
@@ -354,6 +443,17 @@ def build_application(
     ) -> None:
         await handle_application_error(update, context, secrets=(bot_token,))
 
+    async def handle_callback(
+        update: object,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        await handle_callback_query(
+            update,
+            context,
+            command_service=command_service,
+            secrets=(bot_token,),
+        )
+
     application = (
         Application.builder()
         .token(bot_token)
@@ -368,6 +468,7 @@ def build_application(
         MessageHandler(filters.COMMAND, handle_unknown_command),
         group=1,
     )
+    application.add_handler(CallbackQueryHandler(handle_callback))
     application.add_error_handler(handle_error)
 
     return application

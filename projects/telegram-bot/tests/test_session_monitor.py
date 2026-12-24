@@ -46,6 +46,8 @@ def make_monitor(
     callback: Any = None,
     initial_backoff: float = 0.01,
     max_backoff: float = 0.05,
+    include_completion_summary: bool = False,
+    summary_max_chars: int = 500,
 ) -> SessionEventMonitor:
     if callback is None:
 
@@ -65,6 +67,8 @@ def make_monitor(
         max_backoff=max_backoff,
         backoff_jitter=0.0,
         stable_connection_seconds=60.0,
+        include_completion_summary=include_completion_summary,
+        summary_max_chars=summary_max_chars,
     )
 
 
@@ -523,6 +527,272 @@ async def test_session_idle_can_reconcile_missed_terminal_event(tmp_path: Path) 
         await wait_for_notifications(notifications, 2)
         assert notifications[-1].kind is SessionEventKind.EXECUTION_SUCCEEDED
         assert notifications[-1].outcome == "succeeded"
+
+
+def assistant_with_content(
+    message_id: str,
+    content: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "id": message_id,
+        "time": {"created": 10.0},
+        "type": "assistant",
+        "agent": "build",
+        "model": {"id": "model", "providerID": "provider"},
+        "content": content,
+    }
+
+
+async def test_completion_summary_excludes_reasoning_tool_and_code_and_truncates(
+    tmp_path: Path,
+) -> None:
+    fake = FakeOpenCodeClient(name="blender")
+    fake.sessions["ses_summary"] = FakeSession(
+        id="ses_summary",
+        title="Summary session",
+        outcome=None,
+        active=False,
+    )
+    notifications: list[SessionEventNotification] = []
+    monitor = make_monitor(
+        tmp_path,
+        {"blender": fake},
+        notifications,
+        include_completion_summary=True,
+        summary_max_chars=120,
+    )
+    async with monitor:
+        await wait_until(lambda: fake.get_active_sessions_calls >= 1)
+        fake.emit_event("ses_summary", "session.execution.started")
+        await wait_for_notifications(notifications, 1)
+        assert notifications[0].kind is SessionEventKind.EXECUTION_STARTED
+        assert notifications[0].summary is None
+        assert "Summary:" not in format_session_event_notification(notifications[0])
+
+        fake.sessions["ses_summary"].messages = [
+            {"id": "msg_1", "time": {"created": 1.0}, "type": "user", "text": "do work"},
+            assistant_with_content(
+                "msg_2",
+                [
+                    {"type": "reasoning", "text": "PRIVATE_REASONING"},
+                    {
+                        "type": "tool",
+                        "id": "tool_1",
+                        "name": "bash",
+                        "state": {
+                            "status": "completed",
+                            "input": {"command": "echo SECRET_TOOL_COMMAND"},
+                            "content": [{"type": "text", "text": "SECRET_TOOL_OUTPUT"}],
+                        },
+                        "time": {"created": 2.0},
+                    },
+                    {
+                        "type": "text",
+                        "text": (
+                            "Implemented the fix.\n"
+                            "```python\nprint('SECRET_CODE_BLOCK')\n```\n"
+                            "All tests pass."
+                        ),
+                    },
+                ],
+            ),
+            {
+                "id": "msg_3",
+                "time": {"created": 3.0},
+                "type": "idle",
+                "outcome": "succeeded",
+            },
+        ]
+        fake.emit_event("ses_summary", "session.execution.succeeded")
+        await wait_for_notifications(notifications, 2)
+
+    completed = notifications[1]
+    assert completed.kind is SessionEventKind.EXECUTION_SUCCEEDED
+    assert completed.summary is not None
+    assert completed.summary.startswith("Implemented the fix.")
+    assert "All tests pass." in completed.summary
+    assert len(completed.summary) <= 120
+    formatted = format_session_event_notification(completed)
+    validate_telegram_html(formatted)
+    assert "Summary: Implemented the fix." in formatted
+    for forbidden in (
+        "PRIVATE_REASONING",
+        "SECRET_TOOL_COMMAND",
+        "SECRET_TOOL_OUTPUT",
+        "SECRET_CODE_BLOCK",
+        "print('SECRET_CODE_BLOCK')",
+    ):
+        assert forbidden not in completed.summary
+        assert forbidden not in formatted
+
+
+async def test_completion_uses_final_assistant_text_only_and_handles_missing_text(
+    tmp_path: Path,
+) -> None:
+    fake = FakeOpenCodeClient(name="blender")
+    fake.sessions["ses_final"] = FakeSession(
+        id="ses_final",
+        title="Final answer session",
+        outcome=None,
+        active=False,
+    )
+    notifications: list[SessionEventNotification] = []
+    monitor = make_monitor(
+        tmp_path,
+        {"blender": fake},
+        notifications,
+        include_completion_summary=True,
+    )
+    async with monitor:
+        await wait_until(lambda: fake.get_active_sessions_calls >= 1)
+        fake.emit_event("ses_final", "session.execution.started")
+        await wait_for_notifications(notifications, 1)
+        fake.sessions["ses_final"].messages = [
+            assistant_with_content(
+                "msg_early",
+                [{"type": "text", "text": "EARLIER_ASSISTANT_ANSWER"}],
+            ),
+            assistant_with_content(
+                "msg_final",
+                [{"type": "text", "text": "FINAL_ASSISTANT_ANSWER"}],
+            ),
+            {
+                "id": "msg_idle",
+                "time": {"created": 5.0},
+                "type": "idle",
+                "outcome": "succeeded",
+            },
+        ]
+        fake.emit_event("ses_final", "session.execution.succeeded")
+        await wait_for_notifications(notifications, 2)
+        assert notifications[1].summary == "FINAL_ASSISTANT_ANSWER"
+        assert "EARLIER_ASSISTANT_ANSWER" not in format_session_event_notification(notifications[1])
+
+    fake2 = FakeOpenCodeClient(name="blender")
+    fake2.sessions["ses_empty_text"] = FakeSession(
+        id="ses_empty_text",
+        title="No final text",
+        outcome=None,
+        active=False,
+    )
+    notifications2: list[SessionEventNotification] = []
+    monitor2 = make_monitor(
+        tmp_path,
+        {"blender": fake2},
+        notifications2,
+        include_completion_summary=True,
+    )
+    async with monitor2:
+        await wait_until(lambda: fake2.get_active_sessions_calls >= 1)
+        fake2.emit_event("ses_empty_text", "session.execution.started")
+        await wait_for_notifications(notifications2, 1)
+        fake2.sessions["ses_empty_text"].messages = [
+            assistant_with_content(
+                "msg_tool_only",
+                [
+                    {"type": "reasoning", "text": "ONLY_REASONING"},
+                    {
+                        "type": "tool",
+                        "id": "tool_1",
+                        "name": "bash",
+                        "state": {
+                            "status": "completed",
+                            "input": {"command": "SECRET_COMMAND"},
+                            "content": [{"type": "text", "text": "SECRET_OUTPUT"}],
+                        },
+                        "time": {"created": 2.0},
+                    },
+                ],
+            ),
+            {
+                "id": "msg_idle",
+                "time": {"created": 5.0},
+                "type": "idle",
+                "outcome": "succeeded",
+            },
+        ]
+        fake2.emit_event("ses_empty_text", "session.execution.succeeded")
+        await wait_for_notifications(notifications2, 2)
+    completed = notifications2[1]
+    assert completed.summary is None
+    formatted = format_session_event_notification(completed)
+    validate_telegram_html(formatted)
+    assert "Summary:" not in formatted
+    assert "ONLY_REASONING" not in formatted
+    assert "SECRET_COMMAND" not in formatted
+    assert "SECRET_OUTPUT" not in formatted
+    assert "Outcome: succeeded" in formatted
+
+
+async def test_completion_summary_truncates_and_default_is_conservative(
+    tmp_path: Path,
+) -> None:
+    fake = FakeOpenCodeClient(name="blender")
+    fake.sessions["ses_long"] = FakeSession(
+        id="ses_long",
+        title="Long summary",
+        outcome=None,
+        active=False,
+    )
+    notifications: list[SessionEventNotification] = []
+    monitor = make_monitor(
+        tmp_path,
+        {"blender": fake},
+        notifications,
+        include_completion_summary=True,
+        summary_max_chars=40,
+    )
+    async with monitor:
+        await wait_until(lambda: fake.get_active_sessions_calls >= 1)
+        fake.emit_event("ses_long", "session.execution.started")
+        await wait_for_notifications(notifications, 1)
+        long_text = "A" * 120 + "TAIL_SHOULD_BE_TRUNCATED"
+        fake.sessions["ses_long"].messages = [
+            assistant_with_content(
+                "msg_long",
+                [{"type": "text", "text": long_text}],
+            ),
+            {
+                "id": "msg_idle",
+                "time": {"created": 5.0},
+                "type": "idle",
+                "outcome": "succeeded",
+            },
+        ]
+        fake.emit_event("ses_long", "session.execution.succeeded")
+        await wait_for_notifications(notifications, 2)
+    summary = notifications[1].summary
+    assert summary is not None
+    assert len(summary) <= 40
+    assert summary.endswith("…")
+    assert "TAIL_SHOULD_BE_TRUNCATED" not in summary
+    assert "TAIL_SHOULD_BE_TRUNCATED" not in format_session_event_notification(notifications[1])
+
+    fake2 = FakeOpenCodeClient(name="blender")
+    fake2.sessions["ses_default"] = FakeSession(
+        id="ses_default",
+        title="Default summary off",
+        outcome=None,
+        active=False,
+    )
+    notifications2: list[SessionEventNotification] = []
+    monitor2 = make_monitor(tmp_path, {"blender": fake2}, notifications2)
+    async with monitor2:
+        await wait_until(lambda: fake2.get_active_sessions_calls >= 1)
+        fake2.emit_event("ses_default", "session.execution.started")
+        await wait_for_notifications(notifications2, 1)
+        fake2.sessions["ses_default"].messages = [
+            assistant_with_content(
+                "msg_final",
+                [{"type": "text", "text": "DEFAULT_DISABLED_SUMMARY"}],
+            ),
+        ]
+        fake2.emit_event("ses_default", "session.execution.succeeded")
+        await wait_for_notifications(notifications2, 2)
+        await asyncio.sleep(0.03)
+    assert notifications2[1].summary is None
+    assert "DEFAULT_DISABLED_SUMMARY" not in format_session_event_notification(notifications2[1])
+    assert fake2.get_messages_calls == []
 
 
 def test_notification_formatting_escapes_dynamic_values_and_validates() -> None:

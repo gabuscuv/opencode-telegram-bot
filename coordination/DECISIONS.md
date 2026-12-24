@@ -149,3 +149,15 @@
 - **Consequences:**
   - Monitor receives all event types from OpenCode and filters locally; increased event volume is accepted for protocol compatibility.
   - Live OpenCode 2.6.7 SSE verification remains required in the deployment environment (both `opencode-blender` and `opencode-dotnet`).
+
+## DEC-014 — Inline session actions and concise completion notifications
+
+- **Status:** Accepted
+- **Date:** 2026-12-24
+- **Context:** Proactive session notifications embedded manual `/session` text and could grow verbose if assistant content included reasoning, tools, shell commands, or code blocks. Users need one-tap inspection without changing SSE monitoring architecture.
+- **Decision:**
+  - Add `telegram_callbacks.py` with `SessionCallbackCodec` (direct ASCII callback data when <=64 bytes, hashed in-memory token fallback for long/Unicode IDs) and inline buttons `Inspect session` and `Recent history`.
+  - Register `CallbackQueryHandler`; always answer callback queries, validate authorization/callback format/project/session, reuse existing `/session` and `/history` service paths for resolved IDs, and send a separate HTML-validated response. History is fetched only on explicit button press.
+  - Completion notifications remain metadata/outcome only by default. When `SUPERVISOR_NOTIFICATION_INCLUDE_SUMMARY=true`, include only the final assistant text (never earlier assistant messages, reasoning, tool blocks/output, shell commands, or fenced code blocks), truncated to `SUPERVISOR_NOTIFICATION_SUMMARY_MAX_CHARS` (default 500). Missing/empty text yields the minimal outcome notification with action buttons.
+- **Consequences:**
+  - Tokenized fallback buttons expire after a bot restart (friendly error); typical direct callbacks remain stateless. Completion notifications are concise by default and optional summaries remain bounded and stripped of code blocks. Live Telegram delivery verification still depends on production bot credentials.

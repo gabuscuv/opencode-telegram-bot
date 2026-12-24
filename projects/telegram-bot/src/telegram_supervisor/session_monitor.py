@@ -7,6 +7,7 @@ import contextlib
 import inspect
 import logging
 import random
+import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
@@ -24,6 +25,7 @@ from telegram_supervisor.notification_state import (
 )
 from telegram_supervisor.opencode_client import HttpOpenCodeClient, OpenCodeClient
 from telegram_supervisor.opencode_models import OpenCodeEvent
+from telegram_supervisor.session_history import analyze_messages
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +43,24 @@ INTERESTING_EVENT_TYPES = (
 )
 
 _TERMINAL_OUTCOMES = {"succeeded", "failed", "interrupted"}
+_FENCED_CODE_PATTERN = re.compile(r"```[\s\S]*?```")
+_UNCLOSED_CODE_FENCE_PATTERN = re.compile(r"```[\s\S]*\Z")
+
+
+def prepare_notification_summary(text: str, max_chars: int) -> str | None:
+    """Return concise user-facing assistant text without fenced code blocks."""
+
+    cleaned = _FENCED_CODE_PATTERN.sub("", text)
+    cleaned = _UNCLOSED_CODE_FENCE_PATTERN.sub("", cleaned)
+    lines = [line.rstrip() for line in cleaned.splitlines()]
+    compact = "\n".join(lines).strip()
+    if not compact:
+        return None
+    if len(compact) <= max_chars:
+        return compact
+    if max_chars <= 1:
+        return "…"[:max_chars]
+    return compact[: max_chars - 1].rstrip() + "…"
 
 
 class SessionEventKind(StrEnum):
@@ -71,6 +91,7 @@ class SessionEventNotification:
     outcome: str | None = None
     error: str | None = None
     reason: str | None = None
+    summary: str | None = None
 
     @property
     def is_supervisor_managed(self) -> bool:
@@ -93,6 +114,8 @@ class SessionEventMonitor:
         backoff_jitter: float = 0.1,
         stable_connection_seconds: float = 30.0,
         baseline_session_limit: int = 50,
+        include_completion_summary: bool = False,
+        summary_max_chars: int = 500,
     ) -> None:
         project_list = (
             list(projects.opencode_projects) if isinstance(projects, Settings) else list(projects)
@@ -108,6 +131,8 @@ class SessionEventMonitor:
             raise ValueError("backoff_jitter must be in [0, 1)")
         if baseline_session_limit < 1:
             raise ValueError("baseline_session_limit must be positive")
+        if not isinstance(summary_max_chars, int) or summary_max_chars < 1:
+            raise ValueError("summary_max_chars must be a positive integer")
 
         self._projects = {project.id: project for project in project_list}
         self._project_order = project_ids
@@ -122,6 +147,8 @@ class SessionEventMonitor:
         self._backoff_jitter = backoff_jitter
         self._stable_connection_seconds = stable_connection_seconds
         self._baseline_session_limit = baseline_session_limit
+        self._include_completion_summary = include_completion_summary
+        self._summary_max_chars = summary_max_chars
         self._secrets = tuple(
             project.password.get_secret_value()
             for project in project_list
@@ -503,6 +530,7 @@ class SessionEventMonitor:
             session_id,
             session.outcome,
         )
+        summary = await self._fetch_completion_summary(project_id, client, session_id)
         await self._notify(
             SessionEventNotification(
                 kind=self._completion_kind(session.outcome),
@@ -515,6 +543,7 @@ class SessionEventMonitor:
                 origin=origin,
                 task_id=task_id,
                 outcome=session.outcome,
+                summary=summary,
             )
         )
 
@@ -600,6 +629,35 @@ class SessionEventMonitor:
         if title is not None and title.startswith("Supervisor task "):
             return SessionOrigin.SUPERVISOR_MANAGED, None, title
         return SessionOrigin.EXTERNAL_UNKNOWN, None, title
+
+    async def _fetch_completion_summary(
+        self,
+        project_id: str,
+        client: OpenCodeClient,
+        session_id: str,
+    ) -> str | None:
+        if not self._include_completion_summary:
+            return None
+        try:
+            recent = await client.get_messages(session_id, limit=5, order="desc")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "session.monitor.summary_failed project=%s session=%s error=%s",
+                project_id,
+                session_id,
+                self._safe_error_text(exc),
+            )
+            return None
+        chronological = recent.model_copy(update={"data": list(reversed(recent.data))})
+        summary = analyze_messages(chronological)
+        if not summary.final_response:
+            return None
+        return prepare_notification_summary(
+            summary.final_response,
+            self._summary_max_chars,
+        )
 
     def _claim_key(
         self,
@@ -840,6 +898,7 @@ class SessionEventMonitor:
             outcome,
             event.id,
         )
+        summary = await self._fetch_completion_summary(project_id, client, session_id)
         await self._notify(
             SessionEventNotification(
                 kind=self._completion_kind(outcome),
@@ -853,6 +912,7 @@ class SessionEventMonitor:
                 outcome=outcome,
                 error=error_text,
                 reason=reason,
+                summary=summary,
             )
         )
 
@@ -896,6 +956,7 @@ class SessionEventMonitor:
             session_id,
             session.outcome,
         )
+        summary = await self._fetch_completion_summary(project_id, client, session_id)
         await self._notify(
             SessionEventNotification(
                 kind=self._completion_kind(session.outcome),
@@ -907,6 +968,7 @@ class SessionEventMonitor:
                 task_id=task_id,
                 event_id=event.id,
                 outcome=session.outcome,
+                summary=summary,
             )
         )
 
