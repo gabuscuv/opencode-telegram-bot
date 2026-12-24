@@ -117,7 +117,11 @@ class OpenCodeClient(Protocol):
         *,
         types: Sequence[str] | None = None,
     ) -> AsyncIterator[OpenCodeEvent]:
-        """Subscribe to the SSE event stream as an async iterator."""
+        """Subscribe to the complete SSE event stream as an async iterator.
+
+        ``types`` is accepted for backward compatibility but ignored: no event
+        filter query parameter is sent to OpenCode. Callers filter locally.
+        """
         ...
 
 
@@ -795,11 +799,18 @@ class HttpOpenCodeClient:
         *,
         types: Sequence[str] | None = None,
     ) -> AsyncIterator[OpenCodeEvent]:
-        params: list[tuple[str, str]] | None = None
+        """Yield events from the unfiltered ``GET /api/event`` SSE stream.
+
+        The optional ``types`` argument is accepted for compatibility but is
+        intentionally ignored: OpenCode 2.6.7 rejects comma-joined filter
+        values, and the monitor performs allowlist filtering locally.
+        """
+
         if types is not None:
-            type_list = [types] if isinstance(types, str) else list(types)
-            if type_list:
-                params = [("types", ",".join(type_list))]
+            logger.debug(
+                "opencode.events.filter_ignored project=%s reason=client_side_filtering",
+                self._project_id,
+            )
         sse_timeout = httpx.Timeout(
             connect=self._request_timeout,
             read=None,
@@ -811,7 +822,6 @@ class HttpOpenCodeClient:
             async with self._client.stream(
                 "GET",
                 "/api/event",
-                params=params,
                 timeout=sse_timeout,
                 headers={"Accept": "text/event-stream"},
             ) as response:

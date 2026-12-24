@@ -237,7 +237,7 @@ class SessionEventMonitor:
             stream: Any = None
             connected_at: float | None = None
             try:
-                stream = client.subscribe_events(types=INTERESTING_EVENT_TYPES)
+                stream = client.subscribe_events()
                 first = await anext(stream)
                 if not baseline_done:
                     await self._establish_baseline(project_id, client)
@@ -633,18 +633,70 @@ class SessionEventMonitor:
             )
         return True
 
+    @staticmethod
+    def _event_validation_error(event: OpenCodeEvent) -> str | None:
+        data = event.data
+        session_id = data.get("sessionID")
+        if not isinstance(session_id, str) or not session_id.startswith("ses"):
+            return "sessionID must be a string matching ^ses"
+        if event.type == "session.created":
+            title = data.get("title")
+            if title is not None and not isinstance(title, str):
+                return "title must be a string when present"
+            if "projectID" in data and not isinstance(data["projectID"], str):
+                return "projectID must be a string"
+        elif event.type == "session.execution.failed":
+            error = data.get("error")
+            if not isinstance(error, dict):
+                return "error must be a structured object"
+            if not isinstance(error.get("type"), str) or not isinstance(error.get("message"), str):
+                return "error.type and error.message must be strings"
+        elif event.type == "session.execution.interrupted":
+            reason = data.get("reason")
+            if reason not in {"user", "shutdown", "superseded", "inactivity"}:
+                return "reason must be a supported interruption reason"
+        return None
+
     async def _handle_event(
         self,
         project: ProjectConfig,
         client: OpenCodeClient,
         event: OpenCodeEvent,
     ) -> None:
-        session_id = event.session_id
-        if session_id is None:
+        if event.type == "server.connected":
             logger.debug(
-                "session.monitor.event_ignored project=%s event_type=%s reason=no_session",
+                "session.monitor.connection_event project=%s event_id=%s",
+                project.id,
+                event.id,
+            )
+            return
+        if event.type not in INTERESTING_EVENT_TYPES:
+            logger.debug(
+                "session.monitor.event_ignored project=%s event_type=%s event_id=%s "
+                "reason=not_relevant",
                 project.id,
                 event.type,
+                event.id,
+            )
+            return
+        validation_error = self._event_validation_error(event)
+        if validation_error is not None:
+            logger.warning(
+                "session.monitor.event_malformed project=%s event_type=%s event_id=%s reason=%s",
+                project.id,
+                event.type,
+                event.id,
+                validation_error,
+            )
+            return
+        session_id = event.session_id
+        if session_id is None:
+            logger.warning(
+                "session.monitor.event_malformed project=%s event_type=%s event_id=%s "
+                "reason=missing_session_id",
+                project.id,
+                event.type,
+                event.id,
             )
             return
         if event.type == "session.created":
@@ -659,13 +711,6 @@ class SessionEventMonitor:
             await self._handle_execution_completed(project.id, client, event, session_id)
         elif event.type == "session.idle":
             await self._handle_session_idle(project.id, client, event, session_id)
-        else:
-            logger.debug(
-                "session.monitor.event_ignored project=%s event_type=%s event_id=%s",
-                project.id,
-                event.type,
-                event.id,
-            )
 
     async def _handle_session_created(
         self,

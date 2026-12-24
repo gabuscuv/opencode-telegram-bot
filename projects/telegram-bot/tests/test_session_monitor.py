@@ -212,6 +212,52 @@ async def test_supervisor_managed_sessions_do_not_generate_proactive_notificatio
         assert notifications2 == []
 
 
+async def test_monitor_requests_unfiltered_stream_and_ignores_malformed_events(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake = FakeOpenCodeClient(name="blender")
+    notifications: list[SessionEventNotification] = []
+    monitor = make_monitor(tmp_path, {"blender": fake}, notifications)
+
+    async with monitor:
+        await wait_until(lambda: fake.get_active_sessions_calls >= 1)
+        assert fake.subscribe_types_calls == [None]
+
+        missing_session_id = make_event(
+            "evt_bad_1",
+            "session.created",
+            {"title": "No session id"},
+            session_id="ses_bad",
+        )
+        bad_title = make_event(
+            "evt_bad_2",
+            "session.created",
+            {"sessionID": "ses_bad", "title": 123},
+            session_id="ses_bad",
+        )
+        bad_failure = make_event(
+            "evt_bad_3",
+            "session.execution.failed",
+            {"sessionID": "ses_bad", "error": "not-an-object"},
+            session_id="ses_bad",
+        )
+        connection_event = make_event("evt_conn", "server.connected", {"stream": "stream_x"})
+        with caplog.at_level(logging.WARNING):
+            fake.send_event(missing_session_id)
+            fake.send_event(bad_title)
+            fake.send_event(bad_failure)
+            fake.send_event(connection_event)
+            fake.emit_event("ses_good", "session.created", {"title": "Valid after bad"})
+            await wait_for_notifications(notifications, 1)
+            await asyncio.sleep(0.03)
+
+        assert [n.session_id for n in notifications] == ["ses_good"]
+        assert caplog.text.count("session.monitor.event_malformed") == 3
+        assert "connection_event" not in caplog.text
+        assert fake.subscribe_calls == 1
+
+
 async def test_unknown_and_duplicate_events_are_idempotent(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,

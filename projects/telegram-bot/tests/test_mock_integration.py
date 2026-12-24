@@ -260,16 +260,19 @@ async def test_failure_scenario_lifecycle_and_messages() -> None:
         session = await client.create_session(title="integration-failure")
         await set_scenario("failure", session.id)
 
-        async with aclosing(
-            client.subscribe_events(types=["session.execution.failed", "session.idle"])
-        ) as events:
+        async with aclosing(client.subscribe_events()) as events:
             connected = await anext(events)
             assert connected.type == "server.connected"
 
             accepted = await client.send_prompt(session.id, "fail please")
             assert accepted.session_id == session.id
-            collected = await collect_session_events(events, session.id)
+            all_collected = await collect_session_events(events, session.id)
 
+        collected = [
+            event
+            for event in all_collected
+            if event.type in {"session.execution.failed", "session.idle"}
+        ]
         assert [event.type for event in collected] == [
             "session.execution.failed",
             "session.idle",
@@ -299,22 +302,24 @@ async def test_slow_scenario_and_types_filter() -> None:
         session = await client.create_session(title="integration-slow")
         await set_scenario("slow", session.id)
 
-        async with aclosing(
-            client.subscribe_events(
-                types=[
-                    "session.execution.started",
-                    "session.execution.succeeded",
-                    "session.idle",
-                ]
-            )
-        ) as events:
+        async with aclosing(client.subscribe_events()) as events:
             connected = await anext(events)
             assert connected.type == "server.connected"
 
             accepted = await client.send_prompt(session.id, "slow prompt")
             assert accepted.session_id == session.id
-            collected = await collect_session_events(events, session.id)
+            all_collected = await collect_session_events(events, session.id)
 
+        collected = [
+            event
+            for event in all_collected
+            if event.type
+            in {
+                "session.execution.started",
+                "session.execution.succeeded",
+                "session.idle",
+            }
+        ]
         assert [event.type for event in collected] == [
             "session.execution.started",
             "session.execution.succeeded",
@@ -332,30 +337,28 @@ async def test_never_complete_scenario_interrupt_and_messages() -> None:
         session = await client.create_session(title="integration-never-complete")
         await set_scenario("never_complete", session.id)
 
-        async with aclosing(
-            client.subscribe_events(
-                types=[
-                    "session.execution.started",
-                    "session.execution.interrupted",
-                    "session.idle",
-                ]
-            )
-        ) as events:
+        async with aclosing(client.subscribe_events()) as events:
             connected = await anext(events)
             assert connected.type == "server.connected"
 
             accepted = await client.send_prompt(session.id, "never finish")
             assert accepted.session_id == session.id
-            started = await collect_session_events(
+            started_all = await collect_session_events(
                 events,
                 session.id,
                 until_type="session.execution.started",
             )
+            started = [event for event in started_all if event.type == "session.execution.started"]
             assert [event.type for event in started] == ["session.execution.started"]
 
             assert await client.interrupt(session.id) is True
-            interrupted = await collect_session_events(events, session.id)
+            interrupted_all = await collect_session_events(events, session.id)
 
+        interrupted = [
+            event
+            for event in interrupted_all
+            if event.type in {"session.execution.interrupted", "session.idle"}
+        ]
         assert [event.type for event in interrupted] == [
             "session.execution.interrupted",
             "session.idle",

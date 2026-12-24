@@ -176,7 +176,46 @@ async def test_sse_parses_multiple_events_and_extracts_fields() -> None:
     }
 
 
-async def test_sse_types_filter_query_is_sent_to_server() -> None:
+async def test_sse_multiple_events_in_one_chunk_and_split_across_chunks() -> None:
+    first_two = CONNECTED_FRAME + event_frame(
+        "evt_2",
+        "session.created",
+        {"sessionID": "ses_1", "title": "Created"},
+        created=10.0,
+        durable={"aggregateID": "ses_1", "seq": 0, "version": 1},
+    )
+    split_at = len(first_two) - 5
+    streams = TrackingByteStream(
+        [
+            b": heartbeat\n\n",
+            first_two[:split_at],
+            first_two[split_at:],
+            event_frame(
+                "evt_3",
+                "session.execution.started",
+                {"sessionID": "ses_1"},
+                created=11.0,
+                durable={"aggregateID": "ses_1", "seq": 1, "version": 1},
+            ),
+        ]
+    )
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers=SSE_HEADERS, stream=streams)
+
+    async with make_client(handler) as client:
+        events = [event async for event in client.subscribe_events()]
+
+    assert [event.type for event in events] == [
+        "server.connected",
+        "session.created",
+        "session.execution.started",
+    ]
+    assert [event.id for event in events] == ["evt_1", "evt_2", "evt_3"]
+    assert streams.closed
+
+
+async def test_sse_types_argument_does_not_send_filter_query() -> None:
     requests: list[httpx.Request] = []
     stream = TrackingByteStream([CONNECTED_FRAME])
 
@@ -193,7 +232,43 @@ async def test_sse_types_filter_query_is_sent_to_server() -> None:
         ]
 
     assert [event.type for event in events] == ["server.connected"]
-    assert requests[0].url.params.get_list("types") == ["session.execution.succeeded,session.idle"]
+    assert requests[0].url.path == "/api/event"
+    assert requests[0].url.query == b""
+    assert stream.closed
+
+
+async def test_sse_http_400_preserves_sanitized_rejected_filter_value() -> None:
+    rejected = "session.created,session.execution.started"
+    body = {
+        "_tag": "InvalidRequestError",
+        "message": (
+            f'Expected "location.shutdown" | ... | "session.created" | ...; received {rejected!r}'
+        ),
+        "field": "types",
+        "value": rejected,
+    }
+    stream = TrackingByteStream([json.dumps(body).encode()])
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            headers={"content-type": "application/json"},
+            stream=stream,
+        )
+
+    async with make_client(handler) as client:
+        with pytest.raises(OpenCodeHTTPError) as exc_info:
+            async for _event in client.subscribe_events():
+                pass
+
+    error = exc_info.value
+    assert error.status_code == 400
+    assert error.tag == "InvalidRequestError"
+    assert error.path == "/api/event"
+    assert "Expected" in error.message
+    assert rejected in error.message
+    assert error.body == body
+    assert "session.created,session.execution.started" in str(error)
     assert stream.closed
 
 

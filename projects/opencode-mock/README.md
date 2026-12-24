@@ -123,7 +123,7 @@ Emitted event types and when they fire:
 
 `durable` fields use `{"aggregateID": "<sessionID>", "seq": <per-session sequence starting at 0>, "version": 1}`. Event IDs are deterministic (`evt_1`, `evt_2`, ...).
 
-The optional `types` query parameter filters subsequent events (comma-separated and/or repeated values). The initial `server.connected` event is always sent. Invalid event type values return HTTP `400` `InvalidRequestError`.
+The optional `types` query parameter filters subsequent events (comma-separated and/or repeated values). The initial `server.connected` event is always sent. Invalid event type values return HTTP `400` `InvalidRequestError`. Note: live OpenCode 2.6.7 rejected comma-joined `types` values; the Supervisor intentionally requests the unfiltered stream, while the mock retains filter support for its own contract tests.
 
 Multiple SSE subscribers each receive broadcast events for all sessions. Streams are volatile: there is no event replay for events emitted before connection.
 

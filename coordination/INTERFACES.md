@@ -20,7 +20,7 @@ Base URL is configurable per project (for the local mock: `http://127.0.0.1:4096
 | List messages | `GET /api/session/{sessionID}/message` | `200 {"data": [Session.Message.Info...], "cursor": {"previous": null, "next": null}}`; query `limit`, `order`, `type`, `cursor` |
 | Submit prompt | `POST /api/session/{sessionID}/prompt` | `200 {"data": Session.Inbox.User}` |
 | Interrupt session | `POST /api/session/{sessionID}/interrupt` (optional `resume=true\|false`) | `200 {"interrupted": bool}` directly (no wrapper) |
-| Subscribe events | `GET /api/event` (global across server locations; optional `types`) | `text/event-stream`; volatile (no replay) |
+| Subscribe events | `GET /api/event` (global across server locations; optional `types`) | `text/event-stream`; volatile (no replay). Supervisor requests the complete stream with no query and filters locally. |
 
 ### Identifiers
 

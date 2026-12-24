@@ -135,3 +135,17 @@
   - Add `SUPERVISOR_PROACTIVE_SESSION_NOTIFICATIONS` (default `true`) and wire monitor lifecycle into Telegram `post_init`/`post_shutdown`.
 - **Consequences:**
   - Proactive delivery verified against the mock SSE stream and fake clients only; live OpenCode 2.6.7 validation remains pending. Stream volatility can miss intermediate events; reconnect reconciliation is best-effort. Same-server duplicate configured projects would duplicate event association/notifications; event origin remains origin-unknown for external clients.
+
+## DEC-013 — Unfiltered SSE subscription for proactive monitoring
+
+- **Status:** Accepted
+- **Date:** 2026-12-24
+- **Context:** Live OpenCode 2.6.7 returned HTTP 400 `InvalidRequestError` for the monitor's `GET /api/event?types=session.created,session.execution.started,...` request. The 2.6.7 contract schema allows a single enum string or an array, while the client serialized multiple values as one comma-joined string; the mock permissively accepted comma-separated values, hiding the mismatch.
+- **Decision:**
+  - Request the complete unfiltered `GET /api/event` stream (`Accept: text/event-stream`, no query parameters). Keep `types` as an ignored compatibility argument and log filter-ignore at DEBUG.
+  - Filter an explicit local allowlist (`session.created`, `session.execution.started/succeeded/failed/interrupted`, `session.idle`), treat `server.connected` as a connection event, ignore unrelated types at DEBUG, and validate relevant event payloads per schema without terminating the stream on malformed events.
+  - Preserve sanitized HTTP error response details (including rejected filter values when safe) in diagnostics.
+  - Add regression/parsing tests for unfiltered subscriptions, query absence, chunk-split/multi-event SSE frames, malformed events, and diagnostics; extend mock/live-mock integration coverage.
+- **Consequences:**
+  - Monitor receives all event types from OpenCode and filters locally; increased event volume is accepted for protocol compatibility.
+  - Live OpenCode 2.6.7 SSE verification remains required in the deployment environment (both `opencode-blender` and `opencode-dotnet`).

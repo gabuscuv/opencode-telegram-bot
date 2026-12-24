@@ -91,6 +91,7 @@ class FakeOpenCodeClient:
         self.get_messages_queries: list[dict[str, Any]] = []
         self.list_sessions_calls: list[dict[str, Any]] = []
         self.get_active_sessions_calls = 0
+        self.subscribe_types_calls: list[Any] = []
         self.active_sessions_override: dict[str, str] | None = None
         self.interrupt_calls: list[str] = []
         self.subscribe_calls = 0
@@ -477,6 +478,7 @@ class FakeOpenCodeClient:
         types: Sequence[str] | None = None,
     ) -> AsyncIterator[OpenCodeEvent]:
         self.subscribe_calls += 1
+        self.subscribe_types_calls.append(types)
         queue: asyncio.Queue[OpenCodeEvent | BaseException | None] = asyncio.Queue()
         self._subscribers.append(queue)
         try:

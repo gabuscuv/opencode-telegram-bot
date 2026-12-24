@@ -4,7 +4,7 @@
 
 **Phase:** Initial implementation complete and locally validated.
 
-**Integration:** Mock milestone accepted; supervisor HTTP/SSE client integrated against the accepted contract. Deployment hardening added Telegram HTML validation/escaping, rich OpenCode/session/task diagnostics, global Telegram error handling, contextual logging, explicit session activity resolution via `/api/session/active`, active-execution recovery/reconciliation, pre-emission HTTP token redaction, and an independent proactive SSE notification monitor for external/TUI sessions with persistent dedup and reconnect reconciliation. Validation against real existing OpenCode instances and a real Telegram bot token remains pending; the previously logged Telegram token must be rotated.
+**Integration:** Mock milestone accepted; supervisor HTTP/SSE client integrated against the accepted contract. Deployment hardening added Telegram HTML validation/escaping, rich OpenCode/session/task diagnostics, global Telegram error handling, contextual logging, explicit session activity resolution via `/api/session/active`, active-execution recovery/reconciliation, pre-emission HTTP token redaction, and an independent proactive SSE notification monitor for external/TUI sessions with persistent dedup and reconnect reconciliation. Live OpenCode 2.6.7 returned HTTP 400 for the monitor's comma-joined `types` filter query; the client/monitor now request the complete unfiltered `/api/event` stream and filter locally. Validation against real existing OpenCode instances and a real Telegram bot token remains pending; the previously logged Telegram token must be rotated.
 
 ## Milestones
 
