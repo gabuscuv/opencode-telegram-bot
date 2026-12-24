@@ -4,7 +4,7 @@
 
 **Phase:** Initial implementation complete and locally validated.
 
-**Integration:** Mock milestone accepted; supervisor HTTP/SSE client integrated against the accepted contract. Deployment hardening added Telegram HTML validation/escaping, rich OpenCode/session/task diagnostics, global Telegram error handling, contextual logging, explicit session activity resolution via `/api/session/active`, active-execution recovery/reconciliation, and pre-emission HTTP token redaction. Validation against real existing OpenCode instances and a real Telegram bot token remains pending; the previously logged Telegram token must be rotated.
+**Integration:** Mock milestone accepted; supervisor HTTP/SSE client integrated against the accepted contract. Deployment hardening added Telegram HTML validation/escaping, rich OpenCode/session/task diagnostics, global Telegram error handling, contextual logging, explicit session activity resolution via `/api/session/active`, active-execution recovery/reconciliation, pre-emission HTTP token redaction, and an independent proactive SSE notification monitor for external/TUI sessions with persistent dedup and reconnect reconciliation. Validation against real existing OpenCode instances and a real Telegram bot token remains pending; the previously logged Telegram token must be rotated.
 
 ## Milestones
 
@@ -41,7 +41,7 @@
 ## Main-Agent Validation Evidence
 
 - `projects/opencode-mock`: `uv run pytest -q` -> 34 passed (session-list and active-session coverage); Ruff check/format clean.
-- `projects/telegram-bot`: unit/fake tests, live-mock integration tests, and hardening regressions (HTML escaping/validation/splitting, rich communication/session/task diagnostics, global Telegram error handler, failure stages, logging redaction, active-session state, restart/reconciliation tests) added; Ruff check/format clean.
+- `projects/telegram-bot`: unit/fake tests, live-mock integration tests, and hardening regressions (HTML escaping/validation/splitting, rich diagnostics, global Telegram error handler, failure stages, logging redaction, active-session state, restart/reconciliation, proactive session monitor/dedup/reconnect tests) added; Ruff check/format clean.
 - Live mock: started locally on loopback with admin enabled, `/api/info` returned version `2.6.7`, then `OPENCODE_MOCK_BASE_URL=... uv run pytest tests/test_mock_integration.py -q` -> 11 passed; mock stopped cleanly.
 - Configuration checks: `--help` works without config; missing `--check-config` exits 2 with safe field errors; valid `--check-config` exits 0 with safe summary and no MCP/OpenCode/Telegram network calls.
 - Dependency gate compliance: Phase A mock and independent Telegram foundation were completed first; mock was reviewed/accepted and `INTERFACES.md` updated before Phase C implemented HTTP/SSE integration.

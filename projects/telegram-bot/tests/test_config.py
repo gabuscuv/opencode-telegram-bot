@@ -187,3 +187,24 @@ def test_settings_support_multiple_projects() -> None:
     settings = make_settings()
 
     assert [project.id for project in settings.opencode_projects] == ["blender", "dotnet"]
+
+
+def test_proactive_session_notifications_setting_defaults_and_can_be_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert make_settings().proactive_session_notifications is True
+    assert (
+        make_settings(
+            supervisor_proactive_session_notifications=False
+        ).proactive_session_notifications
+        is False
+    )
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
+    monkeypatch.setenv("TELEGRAM_AUTHORIZED_USER_IDS", "101")
+    monkeypatch.setenv(
+        "OPENCODE_PROJECTS",
+        json.dumps([{"id": "blender", "base_url": "http://opencode-blender:4096"}]),
+    )
+    monkeypatch.setenv("SUPERVISOR_PROACTIVE_SESSION_NOTIFICATIONS", "false")
+    assert Settings().proactive_session_notifications is False

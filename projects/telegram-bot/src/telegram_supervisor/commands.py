@@ -30,6 +30,10 @@ from telegram_supervisor.session_history import (
     format_timestamp,
     truncate_text,
 )
+from telegram_supervisor.session_monitor import (
+    SessionEventKind,
+    SessionEventNotification,
+)
 from telegram_supervisor.session_state import SessionActivityState, SessionOverview
 from telegram_supervisor.supervisor import (
     InterruptRequestError,
@@ -349,6 +353,47 @@ def format_task_notification(task: Task) -> str:
     return "\n".join(lines)
 
 
+_SESSION_NOTIFICATION_HEADINGS = {
+    SessionEventKind.SESSION_CREATED: "OpenCode session created",
+    SessionEventKind.EXECUTION_STARTED: "OpenCode execution started",
+    SessionEventKind.EXECUTION_SUCCEEDED: "OpenCode execution succeeded",
+    SessionEventKind.EXECUTION_FAILED: "OpenCode execution failed",
+    SessionEventKind.EXECUTION_INTERRUPTED: "OpenCode execution interrupted",
+}
+
+
+def format_session_event_notification(notification: SessionEventNotification) -> str:
+    """Format a proactive session/execution notification as Telegram HTML."""
+
+    heading = _SESSION_NOTIFICATION_HEADINGS[notification.kind]
+    lines = [
+        bold(heading),
+        f"Project: {escape_html(notification.project_id)}",
+        f"Session: {escape_html(notification.session_title or 'Untitled session')}",
+        f"Session ID: {escape_html(notification.session_id)}",
+        f"Origin: {escape_html(notification.origin.value)}",
+    ]
+    timestamp = format_timestamp(notification.timestamp)
+    if timestamp:
+        label = "Created" if notification.kind is SessionEventKind.SESSION_CREATED else "Timestamp"
+        lines.append(f"{label}: {escape_html(timestamp)}")
+    if notification.kind is not SessionEventKind.SESSION_CREATED:
+        associated = f"yes ({notification.task_id})" if notification.task_id is not None else "no"
+        lines.append(f"Associated Supervisor task: {escape_html(associated)}")
+    if notification.outcome is not None:
+        lines.append(f"Outcome: {escape_html(notification.outcome)}")
+    if notification.error:
+        lines.append(f"Error: {escape_html(notification.error)}")
+    if notification.reason:
+        lines.append(f"Reason: {escape_html(notification.reason)}")
+    lines.append("")
+    lines.append(
+        f"Use /session {escape_html(notification.project_id)} "
+        f"{escape_html(notification.session_id)} to inspect this session."
+    )
+    return "\n".join(lines)
+
+
 class CommandService:
     """Authorizes and handles Telegram commands using the supervisor core."""
 
@@ -589,7 +634,7 @@ class CommandService:
             return f"Supervisor task {task.id} ({task.status.value})"
         if session.title and session.title.startswith("Supervisor task "):
             return "Supervisor-managed session (task record unavailable)"
-        return "External / TUI (External/OpenCode session; not created by Supervisor)"
+        return "External / origin unknown (External/OpenCode session; not created by Supervisor)"
 
     def _format_session_activity_lines(
         self,

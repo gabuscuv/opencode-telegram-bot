@@ -20,7 +20,7 @@ Base URL is configurable per project (for the local mock: `http://127.0.0.1:4096
 | List messages | `GET /api/session/{sessionID}/message` | `200 {"data": [Session.Message.Info...], "cursor": {"previous": null, "next": null}}`; query `limit`, `order`, `type`, `cursor` |
 | Submit prompt | `POST /api/session/{sessionID}/prompt` | `200 {"data": Session.Inbox.User}` |
 | Interrupt session | `POST /api/session/{sessionID}/interrupt` (optional `resume=true\|false`) | `200 {"interrupted": bool}` directly (no wrapper) |
-| Subscribe events | `GET /api/event` (optional `types`) | `text/event-stream` |
+| Subscribe events | `GET /api/event` (global across server locations; optional `types`) | `text/event-stream`; volatile (no replay) |
 
 ### Identifiers
 
@@ -176,6 +176,8 @@ Delivery semantics:
 ## Internal Supervisor Client Boundary
 
 The supervisor's OpenCode client remains independent of FastAPI and Telegram and exposes domain-level operations: server info, list/create/get session, submit prompt, list messages, interrupt, and event stream subscription. It supports configurable base URLs, HTTP Basic Auth, timeouts, and explicit communication errors; credentials are never logged. Session operations are scoped to the selected project's client. Supervisor task records are only created for Telegram-requested tasks, never for externally created OpenCode sessions.
+
+Proactive notification monitoring is a separate service (`session_monitor.py`) with its own SSE subscriptions and `NotificationStateStore`; it consumes `session.created`, `session.execution.started/succeeded/failed/interrupted`, and `session.idle`, suppresses supervisor-managed sessions, baselines existing sessions at startup, persists dedup keys in `processed_notifications`, and never interferes with task dispatch/monitoring.
 
 ## Known Accepted Mock Limitations
 

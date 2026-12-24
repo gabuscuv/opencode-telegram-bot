@@ -18,10 +18,16 @@ import pytest
 
 from telegram_supervisor.config import ProjectConfig
 from telegram_supervisor.models import Task, TaskStatus
+from telegram_supervisor.notification_state import NotificationStateStore
 from telegram_supervisor.opencode_client import HttpOpenCodeClient
 from telegram_supervisor.opencode_errors import OpenCodeHTTPError
 from telegram_supervisor.opencode_models import AssistantMessage, OpenCodeEvent
 from telegram_supervisor.persistence import TaskStore
+from telegram_supervisor.session_monitor import (
+    SessionEventKind,
+    SessionEventMonitor,
+    SessionEventNotification,
+)
 from telegram_supervisor.session_state import (
     SessionActivityState,
     resolve_session_activity,
@@ -153,6 +159,62 @@ async def test_active_session_activity_lifecycle() -> None:
             assert interrupted.state is SessionActivityState.INTERRUPTED
     finally:
         await set_scenario("success")
+
+
+async def test_session_event_monitor_notifies_external_tui_session(
+    tmp_path: Path,
+) -> None:
+    await set_scenario("success")
+    notifications: list[SessionEventNotification] = []
+
+    async def on_notification(notification: SessionEventNotification) -> None:
+        notifications.append(notification)
+
+    async with SessionEventMonitor(
+        [
+            ProjectConfig(
+                id="blender",
+                base_url=MOCK_BASE_URL,  # type: ignore[arg-type]
+                request_timeout_seconds=5.0,
+            )
+        ],
+        state_store=NotificationStateStore(str(tmp_path / "notifications.db")),
+        on_notification=on_notification,
+        initial_backoff=0.05,
+        max_backoff=0.2,
+        backoff_jitter=0.0,
+    ) as monitor:
+        await monitor.wait_until_ready(timeout=5.0)
+        async with make_client() as external_client:
+            session = await external_client.create_session(title="TUI live session <tag>")
+            await external_client.send_prompt(session.id, "hello from external client")
+
+            def all_received() -> bool:
+                kinds = {
+                    notification.kind
+                    for notification in notifications
+                    if notification.session_id == session.id
+                }
+                return {
+                    SessionEventKind.SESSION_CREATED,
+                    SessionEventKind.EXECUTION_STARTED,
+                    SessionEventKind.EXECUTION_SUCCEEDED,
+                } <= kinds
+
+            await wait_until(all_received, timeout=5.0)
+        await asyncio.sleep(0.05)
+        session_notifications = [
+            notification for notification in notifications if notification.session_id == session.id
+        ]
+        assert [n.kind for n in session_notifications].count(SessionEventKind.SESSION_CREATED) == 1
+        assert [n.kind for n in session_notifications].count(
+            SessionEventKind.EXECUTION_STARTED
+        ) == 1
+        assert [n.kind for n in session_notifications].count(
+            SessionEventKind.EXECUTION_SUCCEEDED
+        ) == 1
+        assert all(n.project_id == "blender" for n in session_notifications)
+        assert session_notifications[0].origin.value == "External / origin unknown"
 
 
 async def test_prompt_success_lifecycle_and_messages() -> None:

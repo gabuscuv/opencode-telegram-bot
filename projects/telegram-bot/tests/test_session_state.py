@@ -253,7 +253,7 @@ async def test_sessions_and_session_commands_show_distinct_activity_states(
         assert "State: FAILED" in listing
         assert "State: INTERRUPTED" in listing
         assert "State: UNKNOWN" in listing
-        assert "External / TUI" in listing
+        assert "External / origin unknown" in listing
         assert "User: Start" in listing
         assert "Assistant: Completed work" in listing
         assert "Last activity:" in listing
@@ -268,7 +268,7 @@ async def test_sessions_and_session_commands_show_distinct_activity_states(
         assert "Last recorded outcome: none recorded" in running_detail
         assert "Associated Supervisor task: none" in running_detail
         assert "Latest message:" in running_detail
-        assert "Origin: External / TUI" in running_detail
+        assert "Origin: External / origin unknown" in running_detail
 
         completed_detail = await service.handle_message(101, "/session blender ses_completed")
         validate_telegram_html(completed_detail)

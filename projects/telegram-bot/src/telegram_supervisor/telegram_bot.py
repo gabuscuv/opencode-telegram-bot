@@ -21,6 +21,7 @@ from telegram_supervisor.commands import (
     COMMANDS,
     CommandParseError,
     CommandService,
+    format_session_event_notification,
     format_task_notification,
     parse_command,
 )
@@ -30,6 +31,11 @@ from telegram_supervisor.diagnostics import (
     sanitize_diagnostic_text,
 )
 from telegram_supervisor.models import Task
+from telegram_supervisor.notification_state import NotificationStateStore
+from telegram_supervisor.session_monitor import (
+    SessionEventMonitor,
+    SessionEventNotification,
+)
 from telegram_supervisor.supervisor import Supervisor
 from telegram_supervisor.telegram_formatting import render_telegram_chunks
 
@@ -201,16 +207,77 @@ async def send_task_notification(
         )
 
 
-def build_application(settings: Settings, supervisor: Supervisor) -> Application:
-    """Build a Telegram application with command handlers and lifecycle hooks.
+async def send_session_event_notification(
+    application_instance: Any,
+    notification: SessionEventNotification,
+    user_ids: tuple[int, ...] | list[int] | frozenset[int],
+    *,
+    secrets: tuple[str, ...] = (),
+) -> None:
+    """Broadcast one proactive session notification to authorized Telegram users."""
 
-    This does not start polling or make network requests. Callers are expected
-    to run the returned application or test handler registration directly.
+    try:
+        chunks = render_telegram_chunks(format_session_event_notification(notification))
+    except Exception as exc:
+        logger.error(
+            "telegram.session_notification.render_failed project=%s session=%s kind=%s error=%s",
+            notification.project_id,
+            notification.session_id,
+            notification.kind.value,
+            sanitize_diagnostic_text(
+                format_exception_summary(exc, secrets=secrets),
+                secrets=secrets,
+                max_length=1000,
+            ),
+        )
+        return
+    for user_id in sorted(set(user_ids)):
+        try:
+            for chunk in chunks:
+                if chunk:
+                    await application_instance.bot.send_message(
+                        chat_id=user_id,
+                        text=chunk,
+                        parse_mode=TELEGRAM_PARSE_MODE,
+                    )
+        except Exception as exc:
+            logger.error(
+                "telegram.session_notification.failed project=%s session=%s "
+                "kind=%s chat_id=%s error=%s",
+                notification.project_id,
+                notification.session_id,
+                notification.kind.value,
+                user_id,
+                sanitize_diagnostic_text(
+                    format_exception_summary(exc, secrets=secrets),
+                    secrets=secrets,
+                    max_length=1000,
+                ),
+            )
+
+
+def build_application(
+    settings: Settings,
+    supervisor: Supervisor,
+    *,
+    monitor: SessionEventMonitor | None = None,
+) -> Application:
+    """Build a Telegram application with handlers, notifications, and session monitor.
+
+    This does not start polling, monitoring, or network requests. Callers are
+    expected to run the returned application or test handler registration
+    directly.
     """
 
     authorization = TelegramAuthorization.from_settings(settings)
     command_service = CommandService(supervisor, authorization)
     bot_token = settings.telegram_bot_token.get_secret_value()
+    if monitor is None and settings.proactive_session_notifications:
+        monitor = SessionEventMonitor(
+            settings.opencode_projects,
+            state_store=NotificationStateStore(settings.database_path),
+            task_lookup=supervisor.get_task_by_session,
+        )
 
     async def post_init(application_instance: Any) -> None:
         async def notify_task_change(task: Task) -> None:
@@ -224,8 +291,25 @@ def build_application(settings: Settings, supervisor: Supervisor) -> Application
 
         supervisor.set_task_change_callback(notify_task_change)
         await supervisor.start()
+        if monitor is not None:
+            monitor.set_task_lookup(supervisor.get_task_by_session)
+
+            async def notify_session_event(
+                notification: SessionEventNotification,
+            ) -> None:
+                await send_session_event_notification(
+                    application_instance,
+                    notification,
+                    settings.telegram_authorized_user_ids,
+                    secrets=(bot_token,),
+                )
+
+            monitor.set_notification_callback(notify_session_event)
+            await monitor.start()
 
     async def post_shutdown(_application: Any) -> None:
+        if monitor is not None:
+            await monitor.stop()
         await supervisor.shutdown()
 
     async def handle_command(

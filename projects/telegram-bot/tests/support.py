@@ -247,6 +247,12 @@ class FakeOpenCodeClient:
             queue.put_nowait(event)
         return event
 
+    def send_event(self, event: OpenCodeEvent) -> None:
+        """Deliver an existing event object to all subscribers (for duplicate tests)."""
+
+        for queue in list(self._subscribers):
+            queue.put_nowait(event)
+
     def disconnect_streams(self, error: BaseException | None = None) -> None:
         for queue in list(self._subscribers):
             queue.put_nowait(error)

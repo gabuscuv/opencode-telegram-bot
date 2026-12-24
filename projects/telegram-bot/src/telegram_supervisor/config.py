@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     telegram_authorized_user_ids: Annotated[list[int], NoDecode]
     opencode_projects: Annotated[list[ProjectConfig], NoDecode]
     supervisor_database_path: str = Field(default="supervisor.db", min_length=1)
+    supervisor_proactive_session_notifications: bool = True
 
     @field_validator("telegram_bot_token")
     @classmethod
@@ -134,6 +135,12 @@ class Settings(BaseSettings):
         """Alias for the SQLite task database path."""
 
         return self.supervisor_database_path
+
+    @property
+    def proactive_session_notifications(self) -> bool:
+        """Whether proactive OpenCode session/execution notifications are enabled."""
+
+        return self.supervisor_proactive_session_notifications
 
     def safe_summary(self) -> str:
         """Return a log-safe summary containing no credentials."""

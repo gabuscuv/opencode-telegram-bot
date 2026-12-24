@@ -121,3 +121,17 @@
   - External TUI activity is detectable only when `GET /api/session/active` is supported and reachable; otherwise displayed as `UNKNOWN`. Verified against the mock, not yet against a live OpenCode instance.
   - The previously leaked Telegram bot token must be rotated via BotFather and production secrets updated.
   - `/sessions` performs one bounded latest-message request per listed session (max 5 concurrent).
+
+## DEC-012 — Proactive notifications for external OpenCode session activity
+
+- **Status:** Accepted
+- **Date:** 2026-12-24
+- **Context:** TUI/external sessions were only visible through manual `/sessions` commands. OpenCode 2.6.7 exposes a global volatile `GET /api/event` SSE stream with `session.created`, `session.execution.started/succeeded/failed/interrupted`, and `session.idle`; there is no `session.updated` event. Event data lacks a Supervisor project ID (session.created has OpenCode projectID/location; other events carry sessionID/durable aggregateID), and origin cannot reliably prove TUI versus another external client.
+- **Decision:**
+  - Add independent `SessionEventMonitor` subscribed once per configured OpenCode instance to `/api/event` filtered to lifecycle types, separate from Supervisor task event streams/dispatch.
+  - Establish a silent initial baseline from session-list/active-session APIs; suppress historical notifications at startup. On reconnect use bounded exponential backoff with jitter and reconcile new/active/disappeared sessions where possible.
+  - Notify all authorized Telegram users for external `session.created`, `execution.started`, and completion outcomes using centralized HTML formatting; classify origin as `Supervisor-managed` (task association or title convention) or `External / origin unknown`, never claiming TUI without evidence. Suppress supervisor-managed sessions to avoid duplicate task notifications.
+  - Persist dedup claims in SQLite `processed_notifications` via `NotificationStateStore`; live events use event IDs, creation uses semantic session key; callback/Telegram failures log and never stop monitoring.
+  - Add `SUPERVISOR_PROACTIVE_SESSION_NOTIFICATIONS` (default `true`) and wire monitor lifecycle into Telegram `post_init`/`post_shutdown`.
+- **Consequences:**
+  - Proactive delivery verified against the mock SSE stream and fake clients only; live OpenCode 2.6.7 validation remains pending. Stream volatility can miss intermediate events; reconnect reconciliation is best-effort. Same-server duplicate configured projects would duplicate event association/notifications; event origin remains origin-unknown for external clients.
